@@ -39,8 +39,8 @@ mutate = ["services/foliolum-api/src/auth.rs"]
 [[tier]]
 n = 2
 name = "api parish tenancy, invites, templates and proofreading"
-floor = 85
-measured = false
+floor = 93
+measured = true
 workspace = "services/foliolum-api"
 packages = ["foliolum-api"]
 test_packages = ["foliolum-api"]

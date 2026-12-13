@@ -1,0 +1,260 @@
+//! The live-feature walk: every persona goes through the API on demo data, and after each step the
+//! in-memory store is read back and must match what the API said.
+mod common;
+
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use common::{app_on, call, send, serve_once, who};
+use foliolum_api::App;
+use foliolum_api::proofread::Relay;
+use foliolum_api::store::{Memory, Role, Store as _};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const FOUNDER: &str = "founder";
+const MEMBER: &str = "member";
+const OUTSIDER: &str = "outsider";
+const BULLETIN: &[u8] = b"{\"designcraft\":1,\"demo\":\"St. Example Parish bulletin\"}";
+
+struct World {
+    app: Arc<App<Memory, Relay>>,
+    r: axum::Router,
+    parish: Uuid,
+    invite: String,
+    template: Uuid,
+}
+
+async fn api(w: &World, method: &str, path: &str, sub: &str, body: Option<Value>) -> (StatusCode, Value) {
+    call(&w.r, method, path, Some(&who(sub)), body).await
+}
+
+fn id(v: &Value) -> Uuid {
+    v.as_str().unwrap().parse().unwrap()
+}
+
+/// The relay answers the proofreader's one request with a single fix for "teh".
+fn world() -> World {
+    let answer =
+        json!({"choices": [{"message": {"content": r#"{"fixes":[{"find":"teh","replace":"the","why":"spelling"}]}"#}, "finish_reason": "stop"}]});
+    let relay = Relay::new(&serve_once(answer.to_string()), "demo-key", "demo-model");
+    let (app, r) = app_on(Memory::default(), Some(relay));
+    World { app, r, parish: Uuid::nil(), invite: String::new(), template: Uuid::nil() }
+}
+
+/// Persona 1: no token, no way in, except health and readiness.
+async fn visitor(w: &World) {
+    let (p, t) = (Uuid::new_v4(), Uuid::new_v4());
+    let doc = STANDARD.encode(BULLETIN);
+    let routes: Vec<(&str, String, Option<Value>)> = vec![
+        ("GET", "/api/me".into(), None),
+        ("POST", "/api/parishes".into(), Some(json!({"name": "St. Example Parish"}))),
+        ("POST", format!("/api/parishes/{p}/invites"), None),
+        ("DELETE", format!("/api/parishes/{p}/membership"), None),
+        ("POST", "/api/invites/accept".into(), Some(json!({"token": "nope"}))),
+        ("GET", format!("/api/parishes/{p}/templates"), None),
+        ("POST", format!("/api/parishes/{p}/templates"), Some(json!({"name": "Bulletin", "document": doc}))),
+        ("GET", format!("/api/templates/{t}"), None),
+        ("DELETE", format!("/api/templates/{t}"), None),
+        ("POST", "/api/proofread".into(), Some(json!({"text": "teh"}))),
+        ("GET", format!("/api/proofread/{t}"), None),
+    ];
+    for (method, path, body) in routes {
+        assert_eq!(call(&w.r, method, &path, None, body.clone()).await.0, StatusCode::UNAUTHORIZED, "{method} {path} without a token");
+        let (s, _) = call(&w.r, method, &path, Some("not.a.token"), body).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{method} {path} with a bad token");
+    }
+    for open in ["/api/health", "/api/ready"] {
+        assert_eq!(call(&w.r, "GET", open, None, None).await.0, StatusCode::OK, "{open}");
+    }
+    // Memory has no accessor for a parish count or users, and the refusals above leave nothing a
+    // visitor could have created that memberships()/templates() would show, so there is no
+    // before/after check here (a vacuous empty-store assert was dropped).
+}
+
+/// Persona 2: the founder starts a parish, becomes its admin and makes an invite link.
+async fn founder(w: &mut World) {
+    let (s, me) = api(w, "GET", "/api/me", FOUNDER, None).await;
+    assert_eq!((s, me["parishes"].clone()), (StatusCode::OK, json!([])));
+    assert_eq!(me["proofreading"], true);
+    let (s, p) = api(w, "POST", "/api/parishes", FOUNDER, Some(json!({"name": "St. Example Parish"}))).await;
+    assert_eq!((s, p["role"].as_str()), (StatusCode::OK, Some("admin")));
+    w.parish = id(&p["id"]);
+    let (_, me) = api(w, "GET", "/api/me", FOUNDER, None).await;
+    assert_eq!(me["parishes"], json!([{"id": w.parish, "name": "St. Example Parish", "role": "admin"}]));
+    assert_eq!(me["email"], "founder@example.org");
+    assert_eq!(w.app.store.role(FOUNDER, w.parish).await.unwrap(), Some(Role::Admin));
+    assert_eq!(w.app.store.memberships(FOUNDER).await.unwrap().len(), 1);
+    assert_eq!(w.app.store.parishes_created(FOUNDER).await.unwrap(), 1);
+
+    let (s, inv) = api(w, "POST", &format!("/api/parishes/{}/invites", w.parish), FOUNDER, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(inv["uses"], foliolum_api::limits::INVITE_USES);
+    w.invite = inv["token"].as_str().unwrap().to_string();
+    assert!(!w.invite.is_empty());
+}
+
+/// Persona 3: a second person finds no parish, accepts the invite and is a member.
+async fn invited_member(w: &World) {
+    let (_, me) = api(w, "GET", "/api/me", MEMBER, None).await;
+    assert_eq!(me["parishes"], json!([]));
+    assert!(w.app.store.memberships(MEMBER).await.unwrap().is_empty());
+    assert_eq!(w.app.store.role(MEMBER, w.parish).await.unwrap(), None);
+
+    let (s, joined) = api(w, "POST", "/api/invites/accept", MEMBER, Some(json!({"token": w.invite}))).await;
+    assert_eq!((s, joined["role"].as_str()), (StatusCode::OK, Some("member")));
+    assert_eq!(id(&joined["id"]), w.parish);
+    let (_, me) = api(w, "GET", "/api/me", MEMBER, None).await;
+    assert_eq!(me["parishes"], json!([{"id": w.parish, "name": "St. Example Parish", "role": "member"}]));
+    let stored = w.app.store.memberships(MEMBER).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!((stored[0].id, stored[0].role), (w.parish, Role::Member));
+    assert_eq!(w.app.store.role(MEMBER, w.parish).await.unwrap(), Some(Role::Member));
+    // Each accept uses the invite up by one (25 in all, and the first was above): the 26th is gone.
+    for n in 2..=foliolum_api::limits::INVITE_USES {
+        let (s, _) = api(w, "POST", "/api/invites/accept", MEMBER, Some(json!({"token": w.invite}))).await;
+        assert_eq!(s, StatusCode::OK, "accept {n}");
+    }
+    let (s, _) = api(w, "POST", "/api/invites/accept", MEMBER, Some(json!({"token": w.invite}))).await;
+    assert_eq!(s, StatusCode::GONE);
+    assert_eq!(w.app.store.role(MEMBER, w.parish).await.unwrap(), Some(Role::Member));
+    // The founder is still the admin, and a member may not invite.
+    assert_eq!(w.app.store.role(FOUNDER, w.parish).await.unwrap(), Some(Role::Admin));
+    let (s, _) = api(w, "POST", &format!("/api/parishes/{}/invites", w.parish), MEMBER, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+/// Persona 4, first half: the admin saves a template and the member lists and downloads it.
+async fn sharing(w: &mut World) {
+    let doc = STANDARD.encode(BULLETIN);
+    let path = format!("/api/parishes/{}/templates", w.parish);
+    let (s, t) = api(w, "POST", &path, FOUNDER, Some(json!({"name": "Bulletin", "document": doc}))).await;
+    assert_eq!((s, t["name"].as_str()), (StatusCode::OK, Some("Bulletin")));
+    w.template = id(&t["id"]);
+    let stored = w.app.store.template(w.template).await.unwrap().unwrap();
+    assert_eq!((stored.parish, stored.saved_by_sub.as_str(), stored.document.as_slice()), (w.parish, FOUNDER, BULLETIN));
+
+    let (s, list) = api(w, "GET", &path, MEMBER, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let rows = w.app.store.templates(w.parish).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        list["templates"],
+        json!([{"id": w.template, "name": "Bulletin", "saved_by": "Person founder", "updated": rows[0].updated, "size": BULLETIN.len()}])
+    );
+
+    let (s, got) = api(w, "GET", &format!("/api/templates/{}", w.template), MEMBER, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(STANDARD.decode(got["document"].as_str().unwrap()).unwrap(), BULLETIN);
+    assert_eq!(got["document"], doc);
+    // The member did not save it, so the member may not delete it: only its last saver or an admin.
+    let (s, _) = api(w, "DELETE", &format!("/api/templates/{}", w.template), MEMBER, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(w.app.store.templates(w.parish).await.unwrap().len(), 1);
+}
+
+/// Persona 5: someone in no parish sees nothing of it, and changes nothing.
+async fn outsider(w: &World) {
+    let p = w.parish;
+    let before = w.app.store.templates(p).await.unwrap();
+    let doc = STANDARD.encode(b"intruder");
+    let attempts = [
+        ("GET", format!("/api/parishes/{p}/templates"), None),
+        ("POST", format!("/api/parishes/{p}/templates"), Some(json!({"name": "Mine", "document": doc}))),
+        ("POST", format!("/api/parishes/{p}/invites"), None),
+        ("DELETE", format!("/api/parishes/{p}/membership"), None),
+        ("GET", format!("/api/templates/{}", w.template), None),
+        ("DELETE", format!("/api/templates/{}", w.template), None),
+    ];
+    for (method, path, body) in attempts {
+        // Not "forbidden": the parish and its template look the same as ones that are not there.
+        assert_eq!(api(w, method, &path, OUTSIDER, body).await.0, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    assert_eq!(w.app.store.templates(p).await.unwrap(), before);
+    assert_eq!(w.app.store.role(OUTSIDER, p).await.unwrap(), None);
+    assert!(w.app.store.memberships(OUTSIDER).await.unwrap().is_empty());
+    // A made-up invite does not get them in either.
+    let (s, _) = api(w, "POST", "/api/invites/accept", OUTSIDER, Some(json!({"token": "guess"}))).await;
+    assert_eq!(s, StatusCode::GONE);
+    assert_eq!(w.app.store.role(OUTSIDER, p).await.unwrap(), None);
+}
+
+/// Persona 4, second half: the admin deletes the template and the parish has none left.
+async fn admin_deletes(w: &World) {
+    let path = format!("/api/templates/{}", w.template);
+    assert_eq!(api(w, "DELETE", &path, FOUNDER, None).await.0, StatusCode::NO_CONTENT);
+    assert!(w.app.store.templates(w.parish).await.unwrap().is_empty());
+    assert!(w.app.store.template(w.template).await.unwrap().is_none());
+    assert_eq!(api(w, "GET", &path, MEMBER, None).await.0, StatusCode::NOT_FOUND);
+    let (_, list) = api(w, "GET", &format!("/api/parishes/{}/templates", w.parish), MEMBER, None).await;
+    assert_eq!(list["templates"], json!([]));
+}
+
+/// Persona 6: the member proofreads against the local relay, collects the answer, and is refused
+/// when the text or the request is too big.
+async fn proofreader(w: &World) {
+    let (s, started) = api(w, "POST", "/api/proofread", MEMBER, Some(json!({"text": "Join us after teh Mass."}))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{started}");
+    let path = format!("/api/proofread/{}", started["job"].as_str().unwrap());
+    // Only whoever started the check can ask after it: anyone else is told it is unknown.
+    for other in [OUTSIDER, FOUNDER] {
+        assert_eq!(api(w, "GET", &path, other, None).await.0, StatusCode::NOT_FOUND, "{other} asking after the member's job");
+    }
+    let mut done = Value::Null;
+    for _ in 0..400 {
+        let (s, r) = api(w, "GET", &path, MEMBER, None).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        if r["status"] != "running" {
+            done = r;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_ne!(done, Value::Null, "proofread job timed out");
+    assert_eq!(done["status"], "done", "{done}");
+    let fix = &done["suggestions"][0];
+    assert_eq!(
+        (fix["start"].clone(), fix["end"].clone(), fix["original"].as_str(), fix["replacement"].as_str()),
+        (json!(14), json!(17), Some("teh"), Some("the"))
+    );
+    // Collected, so gone; and nobody else could have collected it.
+    assert_eq!(api(w, "GET", &path, MEMBER, None).await.0, StatusCode::NOT_FOUND);
+    let too_long = "a".repeat(foliolum_api::proofread::MAX_CHARS + 1);
+    assert_eq!(api(w, "POST", "/api/proofread", MEMBER, Some(json!({"text": too_long}))).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    // Short text, but a body past the 64 KiB layer: refused by the body limit, not by MAX_CHARS.
+    let huge = json!({"text": "short", "padding": "b".repeat(70 * 1024)}).to_string();
+    let (s, _) = send(&w.r, "POST", "/api/proofread", Some(&who(MEMBER)), Some(huge)).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    // Proofreading touched no membership.
+    assert_eq!(w.app.store.role(MEMBER, w.parish).await.unwrap(), Some(Role::Member));
+}
+
+/// Persona 7: the member leaves, and the parish is closed to them.
+async fn leaver(w: &World) {
+    let path = format!("/api/parishes/{}/membership", w.parish);
+    assert_eq!(api(w, "DELETE", &path, MEMBER, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.app.store.role(MEMBER, w.parish).await.unwrap(), None);
+    assert!(w.app.store.memberships(MEMBER).await.unwrap().is_empty());
+    let (_, me) = api(w, "GET", "/api/me", MEMBER, None).await;
+    assert_eq!(me["parishes"], json!([]));
+    let list = format!("/api/parishes/{}/templates", w.parish);
+    assert_eq!(api(w, "GET", &list, MEMBER, None).await.0, StatusCode::NOT_FOUND);
+    // Leaving twice is refused; the founder is untouched.
+    assert_eq!(api(w, "DELETE", &path, MEMBER, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.app.store.role(FOUNDER, w.parish).await.unwrap(), Some(Role::Admin));
+}
+
+#[tokio::test]
+async fn every_persona_walks_the_api_and_the_store_agrees() {
+    let mut w = world();
+    visitor(&w).await;
+    founder(&mut w).await;
+    invited_member(&w).await;
+    sharing(&mut w).await;
+    outsider(&w).await;
+    admin_deletes(&w).await;
+    proofreader(&w).await;
+    leaver(&w).await;
+}
