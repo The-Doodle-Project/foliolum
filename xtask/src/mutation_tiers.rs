@@ -245,7 +245,9 @@ mod tests {
         let c = real();
         assert_eq!(c.tiers.iter().map(|t| t.n).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
         assert!(c.tiers.iter().all(|t| t.floor >= 70 && t.shards >= 1));
-        assert!(c.tiers.iter().all(|t| !t.measured), "no floor is measured before the first CI run; set measured when one is");
+        // Tier 1 was measured by the first weekly run (2026-12-12, run 52: 100%). A tier is set measured only
+        // after a full CI run has scored it and its floor is at least the standard's minimum.
+        assert!(c.tiers.iter().filter(|t| t.n >= 2).all(|t| !t.measured), "tiers 2-5 are not measured until a full run scores them at or above 70");
         assert!(c.pending.iter().all(|p| !p.reason.is_empty()));
     }
 
@@ -363,11 +365,12 @@ mod tests {
     #[test]
     fn an_unmeasured_floor_reports_and_a_measured_one_fails() {
         let mut t = real().tiers[0].clone();
+        t.measured = false;
         let low = Score { caught: 1, missed: 9 };
         assert!(check_floor(&t, &low).unwrap().contains("UNMEASURED"));
         t.measured = true;
         assert!(check_floor(&t, &low).unwrap_err().contains("enforced"));
-        assert!(check_floor(&t, &Score { caught: 9, missed: 1 }).is_ok());
+        assert!(check_floor(&t, &Score { caught: 99, missed: 1 }).is_ok());
     }
 
     #[test]

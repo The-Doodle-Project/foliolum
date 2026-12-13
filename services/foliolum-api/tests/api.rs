@@ -1,48 +1,14 @@
 //! The HTTP API end to end, on the in-memory store, with ID tokens signed by a key made here.
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+mod common;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use foliolum_api::auth::Verifier;
+use base64::engine::general_purpose::STANDARD;
+use common::{AUD, ISS, app_on, call, keys, token};
 use foliolum_api::proofread::{Ai, AiError};
 use foliolum_api::store::Memory;
-use foliolum_api::{App, router};
-use http_body_util::BodyExt as _;
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, encode};
-use rsa::pkcs1::EncodeRsaPrivateKey as _;
-use rsa::traits::PublicKeyParts as _;
+use jsonwebtoken::{Algorithm, Header, encode};
 use serde_json::{Value, json};
-use tower::ServiceExt as _;
-
-const ISS: &str = "https://sso.example/oidc";
-const AUD: &str = "foliolum-app";
-
-fn keys() -> &'static (EncodingKey, DecodingKey) {
-    static K: OnceLock<(EncodingKey, DecodingKey)> = OnceLock::new();
-    K.get_or_init(|| {
-        let private = rsa::RsaPrivateKey::new(&mut rand_core(), 2048).unwrap();
-        let pem = private.to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).unwrap();
-        let public = private.to_public_key();
-        let n = URL_SAFE_NO_PAD.encode(public.n().to_bytes_be());
-        let e = URL_SAFE_NO_PAD.encode(public.e().to_bytes_be());
-        (EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(), DecodingKey::from_rsa_components(&n, &e).unwrap())
-    })
-}
-
-fn rand_core() -> rsa::rand_core::OsRng {
-    rsa::rand_core::OsRng
-}
-
-fn token(sub: &str, aud: &str, exp_in: i64) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-    let mut h = Header::new(Algorithm::RS256);
-    h.kid = Some("k1".into());
-    let claims = json!({"iss": ISS, "aud": aud, "sub": sub, "exp": now + exp_in, "iat": now, "email": format!("{sub}@example.org"), "name": format!("Person {sub}")});
-    encode(&h, &claims, &keys().0).unwrap()
-}
 
 /// An AI that fixes "teh" and can be told to be away.
 struct Fake {
@@ -59,23 +25,7 @@ impl Ai for Fake {
 }
 
 fn app(away: bool) -> axum::Router {
-    let verifier = Verifier::fixed(ISS, AUD, HashMap::from([("k1".to_string(), keys().1.clone())]));
-    router(Arc::new(App::new(Memory::default(), verifier, Some(Fake { away }))))
-}
-
-async fn call(app: &axum::Router, method: &str, path: &str, who: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
-    let mut req = Request::builder().method(method).uri(path);
-    if let Some(t) = who {
-        req = req.header("authorization", format!("Bearer {t}"));
-    }
-    let req = match body {
-        Some(b) => req.header("content-type", "application/json").body(Body::from(b.to_string())).unwrap(),
-        None => req.body(Body::empty()).unwrap(),
-    };
-    let res = app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    app_on(Memory::default(), Some(Fake { away })).1
 }
 
 #[tokio::test]

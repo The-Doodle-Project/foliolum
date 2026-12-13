@@ -406,7 +406,8 @@ mod tests {
 
     #[test]
     fn an_unmeasured_tier_reports_survivors_without_failing() {
-        let t = cfg().tiers[0].clone();
+        let mut t = cfg().tiers[0].clone();
+        t.measured = false;
         let out = judge(&t, Some(4), &Counts { caught: 1, missed: 3, timeout: 0, unviable: 0 }, &["a.rs:1: replace x".into()]).unwrap();
         assert!(out[0].contains("in scope 4") && out.iter().any(|l| l.contains("survived")) && out.last().unwrap().contains("UNMEASURED"));
     }

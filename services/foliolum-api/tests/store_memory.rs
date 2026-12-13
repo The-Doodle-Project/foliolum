@@ -1,0 +1,83 @@
+//! The in-memory store's own behaviour, which the other tests lean on.
+use foliolum_api::store::{InviteError, Memory, Role, Store};
+
+#[test]
+fn roles_round_trip_through_their_names() {
+    assert_eq!(Role::Admin.as_str(), "admin");
+    assert_eq!(Role::Member.as_str(), "member");
+    assert_eq!(Role::parse("admin"), Some(Role::Admin));
+    assert_eq!(Role::parse("member"), Some(Role::Member));
+    assert_eq!(Role::parse("owner"), None);
+    assert_eq!(Role::parse(""), None);
+}
+
+#[tokio::test]
+async fn memberships_and_parish_counts_are_per_person() {
+    let s = Memory::default();
+    s.upsert_user("a", "a@x", "Ann").await.unwrap();
+    assert_eq!(s.parishes_created("a").await.unwrap(), 0);
+    let p2 = s.create_parish("a", "B parish").await.unwrap();
+    let p1 = s.create_parish("a", "A parish").await.unwrap();
+    s.create_parish("b", "Other").await.unwrap();
+    assert_eq!(s.parishes_created("a").await.unwrap(), 2);
+    assert_eq!(s.parishes_created("b").await.unwrap(), 1);
+    assert_eq!(s.parishes_created("nobody").await.unwrap(), 0);
+    let m = s.memberships("a").await.unwrap();
+    assert_eq!(m, vec![p1, p2]);
+    assert!(m.iter().all(|x| x.role == Role::Admin));
+    assert_eq!(s.memberships("nobody").await.unwrap(), vec![]);
+}
+
+#[tokio::test]
+async fn an_invite_ends_when_it_expires_or_runs_out() {
+    let s = Memory::default();
+    let p = s.create_parish("a", "St Brigid's").await.unwrap();
+    s.create_invite(p.id, "a", [1; 32], 1000, 2).await.unwrap();
+    let joined = s.accept_invite([1; 32], "b", 999).await.unwrap();
+    assert_eq!((joined.id, joined.role), (p.id, Role::Member));
+    // Already an admin: stays one, and still uses the invite.
+    assert_eq!(s.accept_invite([1; 32], "a", 999).await.unwrap().role, Role::Admin);
+    assert!(matches!(s.accept_invite([1; 32], "c", 999).await, Err(InviteError::Gone)), "used up");
+    assert_eq!(s.role("c", p.id).await.unwrap(), None);
+
+    // Plenty of uses left, but it has expired (at the moment it expires, too).
+    s.create_invite(p.id, "a", [2; 32], 1000, 25).await.unwrap();
+    assert!(matches!(s.accept_invite([2; 32], "c", 1000).await, Err(InviteError::Gone)));
+    assert!(matches!(s.accept_invite([2; 32], "c", 5000).await, Err(InviteError::Gone)));
+    // Not expired but no uses: gone.
+    s.create_invite(p.id, "a", [3; 32], 1000, 0).await.unwrap();
+    assert!(matches!(s.accept_invite([3; 32], "c", 1).await, Err(InviteError::Gone)));
+    // One use is one use.
+    s.create_invite(p.id, "a", [4; 32], 1000, 1).await.unwrap();
+    assert!(s.accept_invite([4; 32], "c", 1).await.is_ok());
+    assert!(matches!(s.accept_invite([4; 32], "d", 1).await, Err(InviteError::Gone)));
+    assert!(matches!(s.accept_invite([9; 32], "d", 1).await, Err(InviteError::Gone)), "unknown");
+}
+
+#[tokio::test]
+async fn a_template_name_is_unique_within_its_parish_only() {
+    let s = Memory::default();
+    let (p, q) = (s.create_parish("a", "P").await.unwrap().id, s.create_parish("a", "Q").await.unwrap().id);
+    let first = s.put_template(p, "a", "Bulletin", b"1", 10).await.unwrap();
+    let other_parish = s.put_template(q, "a", "Bulletin", b"2", 11).await.unwrap();
+    let other_name = s.put_template(p, "a", "Flyer", b"3", 12).await.unwrap();
+    assert_ne!(first, other_parish);
+    assert_ne!(first, other_name);
+    assert_eq!(s.put_template(p, "a", "Bulletin", b"4", 13).await.unwrap(), first);
+    assert_eq!(s.template(first).await.unwrap().unwrap().document, b"4");
+    assert_eq!(s.template(other_parish).await.unwrap().unwrap().document, b"2");
+    assert_eq!(s.templates(p).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn deleting_a_template_removes_it() {
+    let s = Memory::default();
+    let p = s.create_parish("a", "P").await.unwrap().id;
+    let id = s.put_template(p, "a", "Bulletin", b"1", 10).await.unwrap();
+    let keep = s.put_template(p, "a", "Flyer", b"1", 10).await.unwrap();
+    s.delete_template(id).await.unwrap();
+    assert!(s.template(id).await.unwrap().is_none());
+    assert!(s.template(keep).await.unwrap().is_some());
+    assert_eq!(s.templates(p).await.unwrap().len(), 1);
+    assert!(s.ready().await);
+}

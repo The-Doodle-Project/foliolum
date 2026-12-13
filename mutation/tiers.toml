@@ -27,8 +27,8 @@
 [[tier]]
 n = 1
 name = "api sign-in token checks"
-floor = 90
-measured = false
+floor = 95
+measured = true
 workspace = "services/foliolum-api"
 packages = ["foliolum-api"]
 test_packages = ["foliolum-api"]

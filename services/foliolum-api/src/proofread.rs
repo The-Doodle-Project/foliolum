@@ -216,4 +216,19 @@ mod tests {
         assert!(suggestions("abc", "I think it is fine.").is_err());
         assert_eq!(suggestions("abc", r#"{"fixes":[]}"#).unwrap(), vec![]);
     }
+
+    #[test]
+    fn fixes_that_touch_are_both_kept_but_ones_that_overlap_are_not() {
+        let spans =
+            |text: &str, answer: &str| -> Vec<(usize, usize)> { suggestions(text, answer).unwrap().iter().map(|s| (s.start, s.end)).collect() };
+        let fix = |f: &str| format!(r#"{{"find":"{f}","replace":"X","why":"w"}}"#);
+        let answer = |fs: &[&str]| format!(r#"{{"fixes":[{}]}}"#, fs.iter().map(|f| fix(f)).collect::<Vec<_>>().join(","));
+        // The second starts where the first ends.
+        assert_eq!(spans("abcd", &answer(&["ab", "cd"])), vec![(0, 2), (2, 4)]);
+        // The second ends where the first starts (found by going back to the start of the text).
+        assert_eq!(spans("abcd", &answer(&["cd", "ab"])), vec![(0, 2), (2, 4)]);
+        // A later fix that begins inside an earlier one, and an earlier one that begins inside a later one.
+        assert_eq!(spans("abcdef", &answer(&["bcd", "cde"])), vec![(1, 4)]);
+        assert_eq!(spans("abcdef", &answer(&["cde", "bcd"])), vec![(2, 5)]);
+    }
 }
