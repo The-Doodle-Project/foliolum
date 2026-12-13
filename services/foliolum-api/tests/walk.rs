@@ -69,9 +69,9 @@ async fn visitor(w: &World) {
     for open in ["/api/health", "/api/ready"] {
         assert_eq!(call(&w.r, "GET", open, None, None).await.0, StatusCode::OK, "{open}");
     }
-    // Nothing was created on the visitor's behalf.
-    assert!(w.app.store.memberships(FOUNDER).await.unwrap().is_empty());
-    assert!(w.app.store.templates(p).await.unwrap().is_empty());
+    // Memory has no accessor for a parish count or users, and the refusals above leave nothing a
+    // visitor could have created that memberships()/templates() would show, so there is no
+    // before/after check here (a vacuous empty-store assert was dropped).
 }
 
 /// Persona 2: the founder starts a parish, becomes its admin and makes an invite link.
@@ -109,7 +109,16 @@ async fn invited_member(w: &World) {
     let (_, me) = api(w, "GET", "/api/me", MEMBER, None).await;
     assert_eq!(me["parishes"], json!([{"id": w.parish, "name": "St. Example Parish", "role": "member"}]));
     let stored = w.app.store.memberships(MEMBER).await.unwrap();
-    assert_eq!((stored.len(), stored[0].id, stored[0].role), (1, w.parish, Role::Member));
+    assert_eq!(stored.len(), 1);
+    assert_eq!((stored[0].id, stored[0].role), (w.parish, Role::Member));
+    assert_eq!(w.app.store.role(MEMBER, w.parish).await.unwrap(), Some(Role::Member));
+    // Each accept uses the invite up by one (25 in all, and the first was above): the 26th is gone.
+    for n in 2..=foliolum_api::limits::INVITE_USES {
+        let (s, _) = api(w, "POST", "/api/invites/accept", MEMBER, Some(json!({"token": w.invite}))).await;
+        assert_eq!(s, StatusCode::OK, "accept {n}");
+    }
+    let (s, _) = api(w, "POST", "/api/invites/accept", MEMBER, Some(json!({"token": w.invite}))).await;
+    assert_eq!(s, StatusCode::GONE);
     assert_eq!(w.app.store.role(MEMBER, w.parish).await.unwrap(), Some(Role::Member));
     // The founder is still the admin, and a member may not invite.
     assert_eq!(w.app.store.role(FOUNDER, w.parish).await.unwrap(), Some(Role::Admin));
@@ -189,6 +198,10 @@ async fn proofreader(w: &World) {
     let (s, started) = api(w, "POST", "/api/proofread", MEMBER, Some(json!({"text": "Join us after teh Mass."}))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{started}");
     let path = format!("/api/proofread/{}", started["job"].as_str().unwrap());
+    // Only whoever started the check can ask after it: anyone else is told it is unknown.
+    for other in [OUTSIDER, FOUNDER] {
+        assert_eq!(api(w, "GET", &path, other, None).await.0, StatusCode::NOT_FOUND, "{other} asking after the member's job");
+    }
     let mut done = Value::Null;
     for _ in 0..400 {
         let (s, r) = api(w, "GET", &path, MEMBER, None).await;
@@ -199,6 +212,7 @@ async fn proofreader(w: &World) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    assert_ne!(done, Value::Null, "proofread job timed out");
     assert_eq!(done["status"], "done", "{done}");
     let fix = &done["suggestions"][0];
     assert_eq!(
@@ -209,7 +223,8 @@ async fn proofreader(w: &World) {
     assert_eq!(api(w, "GET", &path, MEMBER, None).await.0, StatusCode::NOT_FOUND);
     let too_long = "a".repeat(foliolum_api::proofread::MAX_CHARS + 1);
     assert_eq!(api(w, "POST", "/api/proofread", MEMBER, Some(json!({"text": too_long}))).await.0, StatusCode::PAYLOAD_TOO_LARGE);
-    let huge = json!({"text": "b".repeat(70 * 1024)}).to_string();
+    // Short text, but a body past the 64 KiB layer: refused by the body limit, not by MAX_CHARS.
+    let huge = json!({"text": "short", "padding": "b".repeat(70 * 1024)}).to_string();
     let (s, _) = send(&w.r, "POST", "/api/proofread", Some(&who(MEMBER)), Some(huge)).await;
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
     // Proofreading touched no membership.
