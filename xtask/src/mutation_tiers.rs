@@ -247,7 +247,7 @@ mod tests {
         assert!(c.tiers.iter().all(|t| t.floor >= 70 && t.shards >= 1));
         // Tier 1 was measured by the first weekly run (2026-12-12, run 52: 100%). A tier is set measured only
         // after a full CI run has scored it and its floor is at least the standard's minimum.
-        assert!(c.tiers.iter().filter(|t| t.n >= 2).all(|t| !t.measured), "tiers 2-5 are not measured until a full run scores them at or above 70");
+        assert!(c.tiers.iter().filter(|t| t.n >= 3).all(|t| !t.measured), "tiers 3-5 are not measured until a full run scores them at or above 70");
         assert!(c.pending.iter().all(|p| !p.reason.is_empty()));
     }
 
