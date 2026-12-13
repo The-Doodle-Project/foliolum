@@ -73,3 +73,37 @@ pub async fn send(app: &axum::Router, method: &str, path: &str, who: Option<&str
 pub async fn call(app: &axum::Router, method: &str, path: &str, who: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
     send(app, method, path, who, body.map(|b| b.to_string())).await
 }
+
+/// A one-shot HTTP server on 127.0.0.1 (any free port) that answers its first request with a 200
+/// and `body`; its base URL.
+pub fn serve_once(body: String) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut buf).unwrap();
+            got.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&got).to_string();
+            let Some(split) = text.find("\r\n\r\n") else {
+                if n == 0 {
+                    break;
+                }
+                continue;
+            };
+            let len = text[..split]
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                .unwrap_or(0);
+            if got.len() >= split + 4 + len || n == 0 {
+                break;
+            }
+        }
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        sock.write_all(resp.as_bytes()).unwrap();
+    });
+    url
+}
