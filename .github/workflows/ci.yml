@@ -217,6 +217,50 @@ jobs:
           set -euo pipefail
           "$FOLIOLUM_NODE" scripts/check-brand.mjs --app dist/web
 
+      # The built page, for the editor smoke below. Forgejo 15 supports only the v3 artifact actions (v4+ fail
+      # with GHESNotSupportedError).
+      - uses: actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: web-dist
+          path: dist/web
+          if-no-files-found: error
+          retention-days: 3
+
+  # Opens the built editor in a real Chromium (apps/foliolum-web/e2e): the page loads without console errors,
+  # the demo bulletin opens and the canvas paints. Runs in Playwright's own image, which carries the browser and
+  # its system libraries; the version tag matches @playwright/test in e2e/package-lock.json.
+  editor-smoke:
+    name: Editor browser smoke
+    needs: web
+    runs-on: ${{ vars.RUNNER_LINUX || 'tdp-linux' }}
+    container:
+      image: mcr.microsoft.com/playwright:v1.66.0-noble
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@ad191675b41f6a5b46da9a048cb6893812da158b # v3.1.0-node20
+        with:
+          name: web-dist
+          path: dist/web
+
+      - name: Smoke the built editor
+        working-directory: apps/foliolum-web/e2e
+        env:
+          DIST_DIR: ../../../dist/web
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npx playwright test
+          # A run that matched no tests exits 0 on some versions and tells nothing; require a real pass.
+          node -e '
+            const s = JSON.parse(require("fs").readFileSync("results.json", "utf8")).stats;
+            console.log("smoke:", JSON.stringify(s));
+            if (s.expected < 1 || s.unexpected || s.flaky || s.skipped) { console.error("smoke did not pass at least one test"); process.exit(1); }
+          '
+
   # Mutation testing on the changed lines of the tiers a push touches (mutation/tiers.toml, quality
   # standard section 3). Success in seconds when no mutated file changed; past ~110 mutants it tests an
   # even sample so it stays inside the 3 hour cap. Report-only until a tier's floor is measured. The
@@ -391,7 +435,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [build-test, web, mutation, secrets, semgrep, osv, scripts]
+    needs: [build-test, web, editor-smoke, mutation, secrets, semgrep, osv, scripts]
     runs-on: ${{ vars.RUNNER_LIGHT || 'tdp-k3s-foliolum' }}
     timeout-minutes: 5
     steps:
@@ -405,4 +449,4 @@ jobs:
             n=$((n + 1))
             [ "$r" = success ] || { echo "a job ended as: $r" >&2; exit 1; }
           done
-          [ "$n" -eq 7 ] || { echo "expected 7 results, got $n" >&2; exit 1; }
+          [ "$n" -eq 8 ] || { echo "expected 8 results, got $n" >&2; exit 1; }
