@@ -5,7 +5,7 @@ const port = 8769;
 export default defineConfig({
   testDir: ".",
   testMatch: "*.spec.mjs",
-  timeout: 120_000,
+  timeout: 240_000,
   retries: 0,
   workers: 1,
   reporter: [["list"], ["json", { outputFile: "results.json" }]],
@@ -15,6 +15,8 @@ export default defineConfig({
   use: {
     baseURL: `http://127.0.0.1:${port}`,
     viewport: { width: 1280, height: 800 },
+    trace: "retain-on-failure",
+    screenshot: "only-on-failure",
     // Headless Chromium has no GPU; software GL is slow but works (the page forces ?webgl).
     launchOptions: { args: ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] },
   },

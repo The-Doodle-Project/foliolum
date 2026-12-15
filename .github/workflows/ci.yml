@@ -261,6 +261,15 @@ jobs:
             if (s.expected < 1 || s.unexpected || s.flaky || s.skipped) { console.error("smoke did not pass at least one test"); process.exit(1); }
           '
 
+      # Traces and screenshots of a failed smoke (v3 artifact action, as everywhere on this Forgejo).
+      - if: failure()
+        uses: actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: editor-smoke-results
+          path: apps/foliolum-web/e2e/test-results
+          retention-days: 3
+          if-no-files-found: ignore
+
   # Mutation testing on the changed lines of the tiers a push touches (mutation/tiers.toml, quality
   # standard section 3). Success in seconds when no mutated file changed; past ~110 mutants it tests an
   # even sample so it stays inside the 3 hour cap. Report-only until a tier's floor is measured. The
@@ -392,7 +401,7 @@ jobs:
             "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_amd64"
           echo "${OSV_SHA256}  $bin" | sha256sum -c -
           chmod +x "$bin"
-          "$bin" scan source --config osv-scanner.toml --lockfile Cargo.lock --lockfile services/foliolum-api/Cargo.lock
+          "$bin" scan source --config osv-scanner.toml --lockfile Cargo.lock --lockfile services/foliolum-api/Cargo.lock --lockfile apps/foliolum-web/e2e/package-lock.json
 
   # shellcheck over every tracked shell script, hadolint over every Dockerfile.
   scripts:

@@ -203,6 +203,7 @@ jobs:
             ref="${pair#*=}"
             docker pull --quiet "$ref" >/dev/null
             "$tmp/syft" scan "docker:$ref" --quiet -o "cyclonedx-json=sbom/${name}.cdx.json"
+            docker rmi "$ref" >/dev/null 2>&1 || true
             # An empty bill would pass silently; each image carries at least its base packages.
             n="$({ grep -o '"purl"' "sbom/${name}.cdx.json" || true; } | wc -l)"
             echo "sbom/${name}.cdx.json: ${n} components with a purl"
