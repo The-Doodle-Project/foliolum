@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD;
 use common::{app_on, call, send, who};
 use foliolum_api::limits;
 use foliolum_api::proofread::{Ai, AiError};
-use foliolum_api::store::{InviteError, Membership, Memory, Result as StoreResult, Role, Store, Template, TemplateInfo};
+use foliolum_api::store::{Guarded, InviteError, Membership, Memory, Result as StoreResult, Role, Store, Template, TemplateInfo};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -40,13 +40,13 @@ impl Store for Down {
     async fn create_parish(&self, sub: &str, name: &str) -> StoreResult<Membership> {
         self.0.create_parish(sub, name).await
     }
-    async fn create_invite(&self, parish: Uuid, sub: &str, hash: [u8; 32], expires: i64, uses: i32) -> StoreResult<()> {
+    async fn create_invite(&self, parish: Uuid, sub: &str, hash: [u8; 32], expires: i64, uses: i32) -> Result<(), Guarded> {
         self.0.create_invite(parish, sub, hash, expires, uses).await
     }
     async fn accept_invite(&self, hash: [u8; 32], sub: &str, now: i64) -> Result<Membership, InviteError> {
         self.0.accept_invite(hash, sub, now).await
     }
-    async fn leave(&self, sub: &str, parish: Uuid) -> StoreResult<()> {
+    async fn leave(&self, sub: &str, parish: Uuid) -> Result<(), Guarded> {
         self.0.leave(sub, parish).await
     }
     async fn templates(&self, parish: Uuid) -> StoreResult<Vec<TemplateInfo>> {
