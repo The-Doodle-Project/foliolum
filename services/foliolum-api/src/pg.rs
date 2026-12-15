@@ -185,9 +185,13 @@ impl Store for Pg {
         let mut client = self.client().await.map_err(Guarded::Store)?;
         let tx = client.transaction().await.map_err(store)?;
         // Lock the parish's admin rows so two admins leaving at once cannot both pass the check.
-        let admins = tx.query("select sub from memberships where parish_id = $1 and role = 'admin' for update", &[&parish]).await.map_err(store)?;
+        let admins = tx
+            .query("select sub from memberships where parish_id = $1 and role = 'admin' order by sub for update", &[&parish])
+            .await
+            .map_err(store)?;
         let is_admin = admins.iter().any(|r| r.get::<_, String>(0) == sub);
         if is_admin && admins.len() == 1 {
+            tx.rollback().await.map_err(store)?;
             return Err(Guarded::Refused);
         }
         tx.execute("delete from memberships where parish_id = $1 and sub = $2", &[&parish, &sub]).await.map_err(store)?;

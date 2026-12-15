@@ -1,7 +1,7 @@
 //! The Postgres store against a real database made by deploy/doodlessd/db-init/01-roles.sh.
 //! Skipped unless FOLIOLUM_TEST_OWNER_URL and FOLIOLUM_TEST_APP_URL are set (see README.md).
 use foliolum_api::pg::{Pg, migrate};
-use foliolum_api::store::{InviteError, Role, Store};
+use foliolum_api::store::{Guarded, InviteError, Role, Store};
 
 fn urls() -> Option<(String, String)> {
     Some((std::env::var("FOLIOLUM_TEST_OWNER_URL").ok()?, std::env::var("FOLIOLUM_TEST_APP_URL").ok()?))
@@ -29,10 +29,16 @@ async fn the_postgres_store_keeps_parishes_and_templates() {
     assert_eq!(s.role(&b, p.id).await.unwrap(), None);
 
     let now = 1_900_000_000;
-    s.create_invite(p.id, &a, [7; 32], now + 100, 1).await.unwrap();
-    assert!(matches!(s.accept_invite([7; 32], &b, now + 200).await, Err(InviteError::Gone)), "expired");
-    assert_eq!(s.accept_invite([7; 32], &b, now).await.unwrap().role, Role::Member);
-    assert!(matches!(s.accept_invite([7; 32], &a, now).await, Err(InviteError::Gone)), "used up");
+    let hash = |n: u8| {
+        let mut h = [n; 32];
+        h[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        h
+    };
+    let (h7, h8, h9) = (hash(7), hash(8), hash(9));
+    s.create_invite(p.id, &a, h7, now + 100, 1).await.unwrap();
+    assert!(matches!(s.accept_invite(h7, &b, now + 200).await, Err(InviteError::Gone)), "expired");
+    assert_eq!(s.accept_invite(h7, &b, now).await.unwrap().role, Role::Member);
+    assert!(matches!(s.accept_invite(h7, &a, now).await, Err(InviteError::Gone)), "used up");
     assert_eq!(s.memberships(&b).await.unwrap()[0].name, "St Brigid's");
 
     let id = s.put_template(p.id, &b, "Bulletin", b"one", now).await.unwrap();
@@ -45,6 +51,22 @@ async fn the_postgres_store_keeps_parishes_and_templates() {
     assert!(s.template(id).await.unwrap().is_none());
     s.leave(&b, p.id).await.unwrap();
     assert!(s.memberships(&b).await.unwrap().is_empty());
+
+    // Only an admin of the parish may invite, and a refused invite leaves no row behind.
+    let c = format!("c-{tag}");
+    s.upsert_user(&c, "c@example.org", "Cy").await.unwrap();
+    s.create_invite(p.id, &a, h9, now + 100, 1).await.unwrap();
+    assert_eq!(s.accept_invite(h9, &c, now).await.unwrap().role, Role::Member);
+    assert!(matches!(s.create_invite(p.id, &c, h8, now + 100, 1).await, Err(Guarded::Refused)), "a member who is not an admin");
+    assert!(matches!(s.create_invite(p.id, &b, h8, now + 100, 1).await, Err(Guarded::Refused)), "left member");
+    let d = format!("d-{tag}");
+    s.upsert_user(&d, "d@example.org", "Di").await.unwrap();
+    assert!(matches!(s.create_invite(p.id, &d, h8, now + 100, 1).await, Err(Guarded::Refused)), "outsider");
+    assert!(matches!(s.accept_invite(h8, &d, now).await, Err(InviteError::Gone)), "no invite row was made");
+
+    // The only admin cannot leave (the API has no way to promote a second admin yet).
+    assert!(matches!(s.leave(&a, p.id).await, Err(Guarded::Refused)), "only admin");
+    assert_eq!(s.role(&a, p.id).await.unwrap(), Some(Role::Admin));
 
     // The service's role reads and writes rows, nothing more.
     let (client, conn) = tokio_postgres::connect(&app_url, tokio_postgres::NoTls).await.unwrap();

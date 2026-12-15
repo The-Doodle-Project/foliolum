@@ -244,10 +244,9 @@ async fn leave<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Ca
     member(&app, &c.sub, id).await?;
     match app.store.leave(&c.sub, id).await {
         Ok(()) => Ok(StatusCode::NO_CONTENT),
-        Err(Guarded::Refused) => Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "You're this parish's only admin, so you can't leave it. Name another admin first, or delete the parish.",
-        )),
+        Err(Guarded::Refused) => {
+            Err(ApiError::new(StatusCode::CONFLICT, "You're this parish's only admin, and a parish has to keep an admin, so you can't leave it."))
+        }
         Err(Guarded::Store(e)) => Err(internal(e)),
     }
 }

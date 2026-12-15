@@ -273,7 +273,7 @@ async fn admins_leaving(w: &World) {
     let (s, body) = api(w, "DELETE", &path, FOUNDER, None).await;
     assert_eq!(s, StatusCode::CONFLICT);
     let msg = body["error"].as_str().unwrap();
-    assert!(msg.contains("only admin") && msg.contains("another admin"), "{msg}");
+    assert!(msg.contains("only admin") && msg.contains("keep an admin"), "{msg}");
     assert_eq!(w.app.store.role(FOUNDER, w.parish).await.unwrap(), Some(Role::Admin));
     // Two admins: the first may leave, the one left may not.
     let (_, inv) = api(w, "POST", &format!("/api/parishes/{}/invites", w.parish), FOUNDER, None).await;
