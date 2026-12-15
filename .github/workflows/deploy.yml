@@ -178,6 +178,47 @@ jobs:
           API: ${{ steps.ref.outputs.api }}
         run: deploy/smoke-api-image.sh "$API"
 
+      # A software bill of materials for each image that was just pushed (quality standard: supply chain).
+      # Syft is a checksum-pinned download, like gitleaks in ci.yml. It reads the image from the local
+      # Docker daemon, so the two images buildx pushed without loading are pulled first (the registry
+      # login above still holds). CycloneDX JSON, one file per image, kept as a v3 artifact.
+      - name: SBOM for each image (syft, checksum pinned)
+        env:
+          SYFT_VERSION: 1.57.2
+          SYFT_SHA256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+          APP: ${{ steps.ref.outputs.ref }}
+          API: ${{ steps.ref.outputs.api }}
+          BACKUP: ${{ steps.ref.outputs.backup }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          curl -fsSL --retry 3 -o "$tmp/syft.tar.gz" \
+            "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "${SYFT_SHA256}  $tmp/syft.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/syft.tar.gz" -C "$tmp" syft
+          mkdir -p sbom
+          for pair in "foliolum-app=$APP" "foliolum-api=$API" "foliolum-backup=$BACKUP"; do
+            name="${pair%%=*}"
+            ref="${pair#*=}"
+            docker pull --quiet "$ref" >/dev/null
+            "$tmp/syft" scan "docker:$ref" --quiet -o "cyclonedx-json=sbom/${name}.cdx.json"
+            docker rmi "$ref" >/dev/null 2>&1 || true
+            # An empty bill would pass silently; each image carries at least its base packages.
+            n="$({ grep -o '"purl"' "sbom/${name}.cdx.json" || true; } | wc -l)"
+            echo "sbom/${name}.cdx.json: ${n} components with a purl"
+            [ "$n" -gt 0 ] || { echo "::error::SBOM for ${name} lists no packages" >&2; exit 1; }
+          done
+          rm -rf "$tmp"
+
+      # Forgejo 15 supports only the v3 artifact actions (v4+ fail with GHESNotSupportedError).
+      - uses: actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: sbom
+          path: sbom
+          if-no-files-found: error
+          retention-days: 90
+
   deploy:
     name: Deploy to doodlessd
     needs: image
