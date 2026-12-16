@@ -4,8 +4,8 @@
 # here as a called workflow (ci.yml) and the deploy jobs wait on it.
 #
 # Four jobs on three runners:
-#   ci      ci.yml, called: the full build and test on tdp-linux.
-#   web     on tdp-linux, like CI: the size-tuned web build (thin LTO,
+#   ci      ci.yml, called: the full build and test on tdp-linux-foliolum.
+#   web     on tdp-linux-foliolum, like CI: the size-tuned web build (thin LTO,
 #           wasm-opt -Oz) and the image's build context (deploy/image/prepare.sh), uploaded as an artifact.
 #   image   on tdp-build-foliolum (doodledeutsch-build; host Docker socket, nothing else): builds and pushes
 #           foliolum-app:sha-<commit>-r<run>-<attempt> to the fleet's Forgejo registry, then
@@ -59,7 +59,7 @@ jobs:
   web:
     name: Web build
     needs: ci
-    runs-on: ${{ vars.RUNNER_LINUX || 'tdp-linux' }}
+    runs-on: ${{ vars.RUNNER_LINUX || 'tdp-linux-foliolum' }}
     # Forgejo runs each job in a fresh container; the foliolum-cache volume on doodlemanage keeps the
     # toolchain, cargo registry and target dir between runs (K3s, TDP-661).
     container:

@@ -8,7 +8,7 @@
 #              shard of any tier: that is how tiers 3-5 run in full, one dispatched shard at a time.
 #   changed    lives in ci.yml (job `mutation`, in ci-ok): the changed lines of the tiers a push touches.
 #
-# Runs on tdp-mutation-linux (doodledeutsch-mutation, amd64): one job at a time, 3 CPUs, in the same
+# Runs on tdp-mutation-foliolum (doodlemanage-linux-foliolum, amd64, 6h cap): in the same
 # container and foliolum-cache volume as ci.yml's build-test job. Never on the shared Mac: `xtask
 # mutants` refuses to run without CI set.
 #
@@ -45,7 +45,7 @@ jobs:
   weekly:
     name: Mutants tier ${{ matrix.tier }} shard ${{ matrix.shard }}
     if: "!github.event.inputs.shard"
-    runs-on: ${{ vars.MUTATION_RUNNER || 'tdp-mutation-linux' }}
+    runs-on: ${{ vars.MUTATION_RUNNER || 'tdp-mutation-foliolum' }}
     container:
       image: git.cluster.thedoodleproject.net/fleet/arc-runner:2.338.2-r5
       options: -v foliolum-cache:/home/runner/.cache
@@ -90,7 +90,7 @@ jobs:
   shard:
     name: Mutants tier ${{ github.event.inputs.tier }} shard ${{ github.event.inputs.shard }}
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.shard
-    runs-on: ${{ vars.MUTATION_RUNNER || 'tdp-mutation-linux' }}
+    runs-on: ${{ vars.MUTATION_RUNNER || 'tdp-mutation-foliolum' }}
     container:
       image: git.cluster.thedoodleproject.net/fleet/arc-runner:2.338.2-r5
       options: -v foliolum-cache:/home/runner/.cache
