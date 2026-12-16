@@ -1,5 +1,5 @@
 //! The in-memory store's own behaviour, which the other tests lean on.
-use foliolum_api::store::{InviteError, Memory, Role, Store};
+use foliolum_api::store::{Guarded, InviteError, Memory, Role, Store};
 
 #[test]
 fn roles_round_trip_through_their_names() {
@@ -80,4 +80,39 @@ async fn deleting_a_template_removes_it() {
     assert!(s.template(keep).await.unwrap().is_some());
     assert_eq!(s.templates(p).await.unwrap().len(), 1);
     assert!(s.ready().await);
+}
+
+#[tokio::test]
+async fn only_an_admin_of_the_parish_makes_an_invite() {
+    let s = Memory::default();
+    let p = s.create_parish("a", "P").await.unwrap();
+    let q = s.create_parish("z", "Q").await.unwrap();
+    s.create_invite(p.id, "a", [1; 32], 1000, 1).await.unwrap();
+    s.make_admin(p.id, "b2");
+    s.create_invite(p.id, "b2", [5; 32], 1000, 1).await.unwrap();
+    s.accept_invite([1; 32], "m", 1).await.unwrap();
+    // A plain member, someone outside, and an admin of some other parish are all refused, and no invite is left.
+    for (who, hash) in [("m", [2; 32]), ("nobody", [3; 32]), ("z", [4; 32])] {
+        assert!(matches!(s.create_invite(p.id, who, hash, 1000, 1).await, Err(Guarded::Refused)), "{who}");
+        assert!(matches!(s.accept_invite(hash, "c", 1).await, Err(InviteError::Gone)), "{who} left an invite behind");
+    }
+    assert!(s.create_invite(q.id, "z", [6; 32], 1000, 1).await.is_ok());
+}
+
+#[tokio::test]
+async fn the_last_admin_cannot_leave_but_anyone_else_can() {
+    let s = Memory::default();
+    let p = s.create_parish("a", "P").await.unwrap().id;
+    s.create_invite(p, "a", [1; 32], 1000, 5).await.unwrap();
+    s.accept_invite([1; 32], "m", 1).await.unwrap();
+    assert!(matches!(s.leave("a", p).await, Err(Guarded::Refused)));
+    assert_eq!(s.role("a", p).await.unwrap(), Some(Role::Admin));
+    s.leave("m", p).await.unwrap();
+    assert_eq!(s.role("m", p).await.unwrap(), None);
+    s.accept_invite([1; 32], "m", 1).await.unwrap();
+    s.make_admin(p, "m");
+    s.leave("a", p).await.unwrap();
+    assert!(matches!(s.leave("m", p).await, Err(Guarded::Refused)));
+    // Someone who is not in the parish at all just has nothing to leave.
+    s.leave("nobody", p).await.unwrap();
 }

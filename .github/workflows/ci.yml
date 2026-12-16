@@ -40,6 +40,17 @@ jobs:
     # The runners stop any job at 3 hours, whatever timeout-minutes says, so the web checks are their own
     # job (web, below) and this one stays well inside it.
     timeout-minutes: 170
+    # A real Postgres for services/foliolum-api/tests/pg.rs, so the Postgres store runs under coverage
+    # (TDP-1088). A throwaway database with a throwaway password; the test makes the two roles itself over
+    # the superuser URL, so no psql is needed. Docker Hub, pinned by digest (K3s: no fleet mirror).
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+        env:
+          POSTGRES_PASSWORD: ci-only-throwaway
+          POSTGRES_DB: foliolum
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d foliolum" --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,6 +117,10 @@ jobs:
         # After the fixtures and Node: one gate test runs Pubwork's reader. Runs every test of the root
         # workspace and services/foliolum-api under llvm-cov, fails on a workspace that ran zero tests or a
         # crate below its floor (coverage/floors.json), and writes the lcov file changed-lines reads.
+        env:
+          FOLIOLUM_TEST_ADMIN_URL: postgres://postgres:ci-only-throwaway@postgres:5432/foliolum
+          FOLIOLUM_TEST_OWNER_URL: postgres://foliolum_owner:ci-owner@postgres:5432/foliolum
+          FOLIOLUM_TEST_APP_URL: postgres://foliolum_app:ci-app@postgres:5432/foliolum
         run: cargo xtask coverage
 
       - name: Changed-line coverage (85%)

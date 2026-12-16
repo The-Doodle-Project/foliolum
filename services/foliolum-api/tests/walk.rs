@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use common::{app_on, call, send, serve_once, who};
+use common::{app_on, call, send, send_typed, serve_once, who};
 use foliolum_api::App;
 use foliolum_api::proofread::Relay;
 use foliolum_api::store::{Memory, Role, Store as _};
@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 const FOUNDER: &str = "founder";
 const MEMBER: &str = "member";
+const NEWCOMER: &str = "visitor";
 const OUTSIDER: &str = "outsider";
 const BULLETIN: &[u8] = b"{\"designcraft\":1,\"demo\":\"St. Example Parish bulletin\"}";
 
@@ -68,6 +69,25 @@ async fn visitor(w: &World) {
     }
     for open in ["/api/health", "/api/ready"] {
         assert_eq!(call(&w.r, "GET", open, None, None).await.0, StatusCode::OK, "{open}");
+    }
+    // Authentication comes before the body: a wrong content type, malformed JSON or an oversize
+    // body is a 401 for someone who is not signed in, and its own refusal for someone who is.
+    let big = json!({"name": "x", "padding": "b".repeat(70 * 1024)}).to_string();
+    let bodies = [
+        ("text/plain", "name=St".to_string(), StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        ("application/json", "{not json".to_string(), StatusCode::BAD_REQUEST),
+        ("application/json", json!({"wrong": 1}).to_string(), StatusCode::UNPROCESSABLE_ENTITY),
+        ("application/json", big, StatusCode::PAYLOAD_TOO_LARGE),
+    ];
+    for path in ["/api/parishes", "/api/invites/accept", "/api/proofread"] {
+        for (ct, body, signed_in) in &bodies {
+            let anon = send_typed(&w.r, path, None, ct, body.clone()).await;
+            assert_eq!(anon, StatusCode::UNAUTHORIZED, "{path} {ct} without a token");
+            let bad = send_typed(&w.r, path, Some("not.a.token"), ct, body.clone()).await;
+            assert_eq!(bad, StatusCode::UNAUTHORIZED, "{path} {ct} with a bad token");
+            let known = send_typed(&w.r, path, Some(&who(NEWCOMER)), ct, body.clone()).await;
+            assert_eq!(known, *signed_in, "{path} {ct} signed in");
+        }
     }
     // Memory has no accessor for a parish count or users, and the refusals above leave nothing a
     // visitor could have created that memberships()/templates() would show, so there is no
@@ -246,6 +266,26 @@ async fn leaver(w: &World) {
     assert_eq!(w.app.store.role(FOUNDER, w.parish).await.unwrap(), Some(Role::Admin));
 }
 
+/// Persona 8: an admin may leave while another admin remains, but the last admin may not.
+async fn admins_leaving(w: &World) {
+    let path = format!("/api/parishes/{}/membership", w.parish);
+    // The founder is the only admin: refused, with a message that says what to do, and still admin.
+    let (s, body) = api(w, "DELETE", &path, FOUNDER, None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let msg = body["error"].as_str().unwrap();
+    assert!(msg.contains("only admin") && msg.contains("keep an admin"), "{msg}");
+    assert_eq!(w.app.store.role(FOUNDER, w.parish).await.unwrap(), Some(Role::Admin));
+    // Two admins: the first may leave, the one left may not.
+    let (_, inv) = api(w, "POST", &format!("/api/parishes/{}/invites", w.parish), FOUNDER, None).await;
+    let token = inv["token"].as_str().unwrap();
+    assert_eq!(api(w, "POST", "/api/invites/accept", MEMBER, Some(json!({"token": token}))).await.0, StatusCode::OK);
+    w.app.store.make_admin(w.parish, MEMBER);
+    assert_eq!(api(w, "DELETE", &path, FOUNDER, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.app.store.role(FOUNDER, w.parish).await.unwrap(), None);
+    assert_eq!(api(w, "DELETE", &path, MEMBER, None).await.0, StatusCode::CONFLICT);
+    assert_eq!(w.app.store.role(MEMBER, w.parish).await.unwrap(), Some(Role::Admin));
+}
+
 #[tokio::test]
 async fn every_persona_walks_the_api_and_the_store_agrees() {
     let mut w = world();
@@ -257,4 +297,5 @@ async fn every_persona_walks_the_api_and_the_store_agrees() {
     admin_deletes(&w).await;
     proofreader(&w).await;
     leaver(&w).await;
+    admins_leaving(&w).await;
 }

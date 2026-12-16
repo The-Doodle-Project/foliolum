@@ -10,11 +10,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::Deserialize;
@@ -24,7 +25,7 @@ use uuid::Uuid;
 
 use auth::{Caller, Verifier};
 use proofread::{Ai, AiError};
-use store::{InviteError, Role, Store};
+use store::{Guarded, InviteError, Role, Store};
 
 /// Limits, kept small: this serves parish offices, not a public API.
 pub mod limits {
@@ -149,10 +150,21 @@ fn name(raw: &str, what: &str) -> Res<String> {
     Ok(n.to_string())
 }
 
+/// Signs the caller in before anything else sees the request, so a body that is the wrong type,
+/// malformed or too big (the handlers' extractors) is never looked at for someone who is not
+/// signed in: they get 401, always.
+async fn authenticate<S: Store, A: Ai>(State(app): St<S, A>, mut req: Request, next: Next) -> Response {
+    match caller(&app, req.headers()).await {
+        Ok(c) => {
+            req.extensions_mut().insert(c);
+            next.run(req).await
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
 pub fn router<S: Store, A: Ai>(app: Arc<App<S, A>>) -> Router {
-    Router::new()
-        .route("/api/health", get(|| async { "ok\n" }))
-        .route("/api/ready", get(ready::<S, A>))
+    let signed_in = Router::new()
         .route("/api/me", get(me::<S, A>))
         .route("/api/parishes", post(create_parish::<S, A>))
         .route("/api/parishes/{id}/invites", post(create_invite::<S, A>))
@@ -165,6 +177,11 @@ pub fn router<S: Store, A: Ai>(app: Arc<App<S, A>>) -> Router {
         .route("/api/templates/{id}", get(get_template::<S, A>).delete(delete_template::<S, A>))
         .route("/api/proofread", post(proofread::<S, A>).layer(DefaultBodyLimit::max(64 * 1024)))
         .route("/api/proofread/{id}", get(proofread_job::<S, A>))
+        .route_layer(middleware::from_fn_with_state(app.clone(), authenticate::<S, A>));
+    Router::new()
+        .route("/api/health", get(|| async { "ok\n" }))
+        .route("/api/ready", get(ready::<S, A>))
+        .merge(signed_in)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(app)
 }
@@ -173,8 +190,7 @@ async fn ready<S: Store, A: Ai>(State(app): St<S, A>) -> StatusCode {
     if app.store.ready().await { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
 }
 
-async fn me<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap) -> Res<Json<Value>> {
-    let c = caller(&app, &headers).await?;
+async fn me<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>) -> Res<Json<Value>> {
     let parishes = app.store.memberships(&c.sub).await.map_err(internal)?;
     Ok(Json(json!({"sub": c.sub, "email": c.email, "name": c.name, "parishes": parishes, "proofreading": app.ai.is_some()})))
 }
@@ -184,8 +200,7 @@ struct NameBody {
     name: String,
 }
 
-async fn create_parish<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap, Json(b): Json<NameBody>) -> Res<Json<Value>> {
-    let c = caller(&app, &headers).await?;
+async fn create_parish<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>, Json(b): Json<NameBody>) -> Res<Json<Value>> {
     let n = name(&b.name, "parish")?;
     if app.store.parishes_created(&c.sub).await.map_err(internal)? >= limits::PARISHES_PER_PERSON {
         return Err(ApiError::new(StatusCode::CONFLICT, format!("You can start up to {} parishes.", limits::PARISHES_PER_PERSON)));
@@ -198,14 +213,17 @@ fn hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-async fn create_invite<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap, Path(id): Path<Uuid>) -> Res<Json<Value>> {
-    let c = caller(&app, &headers).await?;
+async fn create_invite<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>, Path(id): Path<Uuid>) -> Res<Json<Value>> {
     if member(&app, &c.sub, id).await? != Role::Admin {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "Only the parish's admins can invite people."));
     }
     let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 24]>());
     let expires = now() + limits::INVITE_DAYS * 86_400;
-    app.store.create_invite(id, &c.sub, hash(&token), expires, limits::INVITE_USES).await.map_err(internal)?;
+    match app.store.create_invite(id, &c.sub, hash(&token), expires, limits::INVITE_USES).await {
+        Ok(()) => {}
+        Err(Guarded::Refused) => return Err(ApiError::new(StatusCode::FORBIDDEN, "Only the parish's admins can invite people.")),
+        Err(Guarded::Store(e)) => return Err(internal(e)),
+    }
     Ok(Json(json!({"token": token, "expires": expires, "uses": limits::INVITE_USES})))
 }
 
@@ -214,8 +232,7 @@ struct TokenBody {
     token: String,
 }
 
-async fn accept_invite<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap, Json(b): Json<TokenBody>) -> Res<Json<Value>> {
-    let c = caller(&app, &headers).await?;
+async fn accept_invite<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>, Json(b): Json<TokenBody>) -> Res<Json<Value>> {
     match app.store.accept_invite(hash(b.token.trim()), &c.sub, now()).await {
         Ok(m) => Ok(Json(json!(m))),
         Err(InviteError::Gone) => Err(ApiError::new(StatusCode::GONE, "That invite link has expired or been used up. Ask for a new one.")),
@@ -223,15 +240,18 @@ async fn accept_invite<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap
     }
 }
 
-async fn leave<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap, Path(id): Path<Uuid>) -> Res<StatusCode> {
-    let c = caller(&app, &headers).await?;
+async fn leave<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>, Path(id): Path<Uuid>) -> Res<StatusCode> {
     member(&app, &c.sub, id).await?;
-    app.store.leave(&c.sub, id).await.map_err(internal)?;
-    Ok(StatusCode::NO_CONTENT)
+    match app.store.leave(&c.sub, id).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(Guarded::Refused) => {
+            Err(ApiError::new(StatusCode::CONFLICT, "You're this parish's only admin, and a parish has to keep an admin, so you can't leave it."))
+        }
+        Err(Guarded::Store(e)) => Err(internal(e)),
+    }
 }
 
-async fn list_templates<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap, Path(id): Path<Uuid>) -> Res<Json<Value>> {
-    let c = caller(&app, &headers).await?;
+async fn list_templates<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>, Path(id): Path<Uuid>) -> Res<Json<Value>> {
     member(&app, &c.sub, id).await?;
     Ok(Json(json!({"templates": app.store.templates(id).await.map_err(internal)?})))
 }
@@ -245,11 +265,10 @@ struct TemplateBody {
 
 async fn put_template<S: Store, A: Ai>(
     State(app): St<S, A>,
-    headers: HeaderMap,
+    Extension(c): Extension<Caller>,
     Path(id): Path<Uuid>,
     Json(b): Json<TemplateBody>,
 ) -> Res<Json<Value>> {
-    let c = caller(&app, &headers).await?;
     member(&app, &c.sub, id).await?;
     let n = name(&b.name, "template")?;
     let doc = STANDARD.decode(b.document.as_bytes()).map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "The template didn't arrive whole."))?;
@@ -267,8 +286,7 @@ async fn put_template<S: Store, A: Ai>(
     Ok(Json(json!({"id": tid, "name": n})))
 }
 
-async fn get_template<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap, Path(id): Path<Uuid>) -> Res<Json<Value>> {
-    let c = caller(&app, &headers).await?;
+async fn get_template<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>, Path(id): Path<Uuid>) -> Res<Json<Value>> {
     let not_found = || ApiError::new(StatusCode::NOT_FOUND, "That template isn't there any more.");
     let t = app.store.template(id).await.map_err(internal)?.ok_or_else(not_found)?;
     if app.store.role(&c.sub, t.parish).await.map_err(internal)?.is_none() {
@@ -277,8 +295,7 @@ async fn get_template<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap,
     Ok(Json(json!({"id": id, "name": t.name, "document": STANDARD.encode(&t.document)})))
 }
 
-async fn delete_template<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap, Path(id): Path<Uuid>) -> Res<StatusCode> {
-    let c = caller(&app, &headers).await?;
+async fn delete_template<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>, Path(id): Path<Uuid>) -> Res<StatusCode> {
     let not_found = || ApiError::new(StatusCode::NOT_FOUND, "That template isn't there any more.");
     let t = app.store.template(id).await.map_err(internal)?.ok_or_else(not_found)?;
     match app.store.role(&c.sub, t.parish).await.map_err(internal)? {
@@ -300,8 +317,11 @@ struct TextBody {
 const UNAVAILABLE: &str = "Proofreading isn't available right now. Try again later.";
 
 /// Starts a check: 202 with the job to ask after at `GET /api/proofread/{job}`.
-async fn proofread<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap, Json(b): Json<TextBody>) -> Res<(StatusCode, Json<Value>)> {
-    let c = caller(&app, &headers).await?;
+async fn proofread<S: Store, A: Ai>(
+    State(app): St<S, A>,
+    Extension(c): Extension<Caller>,
+    Json(b): Json<TextBody>,
+) -> Res<(StatusCode, Json<Value>)> {
     let unavailable = || ApiError::new(StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE);
     if app.ai.is_none() {
         return Err(unavailable());
@@ -349,8 +369,7 @@ async fn proofread<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap, Js
 /// A check's progress: `running`, `done` with its suggestions, or `failed` with why (always 200,
 /// so the message is never replaced on the way). A finished job is gone once collected; 404 for
 /// one that is unknown, someone else's, or lost to a restart.
-async fn proofread_job<S: Store, A: Ai>(State(app): St<S, A>, headers: HeaderMap, Path(id): Path<Uuid>) -> Res<Json<Value>> {
-    let c = caller(&app, &headers).await?;
+async fn proofread_job<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>, Path(id): Path<Uuid>) -> Res<Json<Value>> {
     let mut jobs = app.jobs.lock().unwrap_or_else(|e| e.into_inner());
     let gone = || ApiError::new(StatusCode::NOT_FOUND, "That check was lost (Foliolum's server restarted). Proofread again.");
     match jobs.get(&id) {

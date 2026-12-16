@@ -70,6 +70,15 @@ pub async fn send(app: &axum::Router, method: &str, path: &str, who: Option<&str
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
+/// Sends a request with a raw body and the given content type.
+pub async fn send_typed(app: &axum::Router, path: &str, who: Option<&str>, content_type: &str, body: String) -> StatusCode {
+    let mut req = Request::builder().method("POST").uri(path).header("content-type", content_type);
+    if let Some(t) = who {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap().status()
+}
+
 pub async fn call(app: &axum::Router, method: &str, path: &str, who: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
     send(app, method, path, who, body.map(|b| b.to_string())).await
 }

@@ -397,15 +397,9 @@ impl Dialog {
 
     fn signed_in(&mut self, ui: &mut egui::Ui, st: &mut State) {
         let (name, email) = st.me.as_ref().map(|m| (m.name.clone(), m.email.clone())).unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(if name.is_empty() { "Signed in.".to_string() } else { format!("Signed in as {name}.") });
-            if !email.is_empty() && email != name {
-                ui.label(egui::RichText::new(email).small());
-            }
-            if ui.small_button("Sign out").clicked() {
-                st.want(Want::SignOut);
-            }
-        });
+        if crate::names::account_header(ui, &name, &email) {
+            st.want(Want::SignOut);
+        }
         ui.separator();
         let parishes = st.parishes().to_vec();
         if parishes.is_empty() {
@@ -569,7 +563,7 @@ pub fn start_section(ui: &mut egui::Ui) {
         }
         ui.horizontal_wrapped(|ui| {
             for t in &list {
-                let by = if t.saved_by.is_empty() { String::new() } else { format!("Saved by {}", t.saved_by) };
+                let by = crate::names::saved_by_line(&t.saved_by);
                 let r = ui.button(&t.name).on_hover_text(by);
                 if r.clicked() {
                     st.want(Want::OpenTemplate { id: t.id.clone(), name: t.name.clone() });

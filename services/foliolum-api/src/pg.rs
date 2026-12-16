@@ -4,7 +4,7 @@ use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use tokio_postgres::NoTls;
 use uuid::Uuid;
 
-use crate::store::{InviteError, Membership, Result, Role, Store, Template, TemplateInfo};
+use crate::store::{Guarded, InviteError, Membership, Result, Role, Store, Template, TemplateInfo};
 
 const MIGRATIONS: &[(&str, &str)] = &[("0001_init", include_str!("../migrations/0001_init.sql"))];
 
@@ -136,16 +136,19 @@ impl Store for Pg {
         Ok(Membership { id, name: name.into(), role: Role::Admin })
     }
 
-    async fn create_invite(&self, parish: Uuid, sub: &str, hash: [u8; 32], expires: i64, uses: i32) -> Result<()> {
-        self.client()
-            .await?
+    async fn create_invite(&self, parish: Uuid, sub: &str, hash: [u8; 32], expires: i64, uses: i32) -> std::result::Result<(), Guarded> {
+        let client = self.client().await.map_err(Guarded::Store)?;
+        // One statement: the invite exists only if the creator is an admin of the parish.
+        let made = client
             .execute(
-                "insert into invites (token_hash, parish_id, created_by, expires_at, uses_left) values ($1, $2, $3, to_timestamp($4::bigint), $5)",
+                "insert into invites (token_hash, parish_id, created_by, expires_at, uses_left)
+                 select $1::bytea, $2::uuid, $3::text, to_timestamp($4::bigint), $5::integer
+                 where exists (select 1 from memberships where parish_id = $2 and sub = $3 and role = 'admin')",
                 &[&hash.as_slice(), &parish, &sub, &expires, &uses],
             )
             .await
-            .map_err(err)?;
-        Ok(())
+            .map_err(|e| Guarded::Store(err(e)))?;
+        if made == 0 { Err(Guarded::Refused) } else { Ok(()) }
     }
 
     async fn accept_invite(&self, hash: [u8; 32], sub: &str, now: i64) -> std::result::Result<Membership, InviteError> {
@@ -177,8 +180,22 @@ impl Store for Pg {
         Ok(Membership { id: parish, name: row.get(0), role: role(row.get(1)) })
     }
 
-    async fn leave(&self, sub: &str, parish: Uuid) -> Result<()> {
-        self.client().await?.execute("delete from memberships where parish_id = $1 and sub = $2", &[&parish, &sub]).await.map_err(err)?;
+    async fn leave(&self, sub: &str, parish: Uuid) -> std::result::Result<(), Guarded> {
+        let store = |e: tokio_postgres::Error| Guarded::Store(e.detail());
+        let mut client = self.client().await.map_err(Guarded::Store)?;
+        let tx = client.transaction().await.map_err(store)?;
+        // Lock the parish's admin rows so two admins leaving at once cannot both pass the check.
+        let admins = tx
+            .query("select sub from memberships where parish_id = $1 and role = 'admin' order by sub for update", &[&parish])
+            .await
+            .map_err(store)?;
+        let is_admin = admins.iter().any(|r| r.get::<_, String>(0) == sub);
+        if is_admin && admins.len() == 1 {
+            tx.rollback().await.map_err(store)?;
+            return Err(Guarded::Refused);
+        }
+        tx.execute("delete from memberships where parish_id = $1 and sub = $2", &[&parish, &sub]).await.map_err(store)?;
+        tx.commit().await.map_err(store)?;
         Ok(())
     }
 

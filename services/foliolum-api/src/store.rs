@@ -64,6 +64,14 @@ pub enum InviteError {
     Store(String),
 }
 
+/// A write the store refuses on the caller's standing, checked in the same transaction as the write.
+#[derive(Debug)]
+pub enum Guarded {
+    /// Not allowed: for an invite, the caller is no admin of the parish; for leaving, the caller is its last admin.
+    Refused,
+    Store(String),
+}
+
 pub type Result<T> = std::result::Result<T, String>;
 
 /// The backend's storage. Every method is one transaction.
@@ -73,11 +81,20 @@ pub trait Store: Send + Sync + 'static {
     fn role(&self, sub: &str, parish: Uuid) -> impl Future<Output = Result<Option<Role>>> + Send;
     fn parishes_created(&self, sub: &str) -> impl Future<Output = Result<i64>> + Send;
     fn create_parish(&self, sub: &str, name: &str) -> impl Future<Output = Result<Membership>> + Send;
-    fn create_invite(&self, parish: Uuid, sub: &str, hash: [u8; 32], expires: i64, uses: i32) -> impl Future<Output = Result<()>> + Send;
+    /// Records an invite made by `sub`, who must be an admin of the parish (else [`Guarded::Refused`]).
+    fn create_invite(
+        &self,
+        parish: Uuid,
+        sub: &str,
+        hash: [u8; 32],
+        expires: i64,
+        uses: i32,
+    ) -> impl Future<Output = std::result::Result<(), Guarded>> + Send;
     /// Joins `sub` to the invite's parish as a member (kept as admin if they already are one) and
     /// uses the invite up by one.
     fn accept_invite(&self, hash: [u8; 32], sub: &str, now: i64) -> impl Future<Output = std::result::Result<Membership, InviteError>> + Send;
-    fn leave(&self, sub: &str, parish: Uuid) -> impl Future<Output = Result<()>> + Send;
+    /// Removes `sub` from the parish, unless they are its last admin ([`Guarded::Refused`]).
+    fn leave(&self, sub: &str, parish: Uuid) -> impl Future<Output = std::result::Result<(), Guarded>> + Send;
     fn templates(&self, parish: Uuid) -> impl Future<Output = Result<Vec<TemplateInfo>>> + Send;
     /// Saves a template under `name`, replacing the parish's template of that name.
     fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64) -> impl Future<Output = Result<Uuid>> + Send;
@@ -95,11 +112,17 @@ struct Mem {
     users: HashMap<String, (String, String)>,
     parishes: HashMap<Uuid, (String, String)>,
     members: HashMap<(Uuid, String), Role>,
-    invites: HashMap<[u8; 32], (Uuid, i64, i32)>,
+    /// Hash to (parish, expires, uses left, created by).
+    invites: HashMap<[u8; 32], (Uuid, i64, i32, String)>,
     templates: HashMap<Uuid, (Template, i64)>,
 }
 
 impl Memory {
+    /// Makes `sub` an admin of `parish` (the API has no way to promote yet; the tests need two admins).
+    pub fn make_admin(&self, parish: Uuid, sub: &str) {
+        self.with(|m| m.members.insert((parish, sub.to_string()), Role::Admin));
+    }
+
     fn with<T>(&self, f: impl FnOnce(&mut Mem) -> T) -> T {
         f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -136,13 +159,18 @@ impl Store for Memory {
         });
         Ok(Membership { id, name: name.into(), role: Role::Admin })
     }
-    async fn create_invite(&self, parish: Uuid, _sub: &str, hash: [u8; 32], expires: i64, uses: i32) -> Result<()> {
-        self.with(|m| m.invites.insert(hash, (parish, expires, uses)));
-        Ok(())
+    async fn create_invite(&self, parish: Uuid, sub: &str, hash: [u8; 32], expires: i64, uses: i32) -> std::result::Result<(), Guarded> {
+        self.with(|m| {
+            if m.members.get(&(parish, sub.to_string())) != Some(&Role::Admin) {
+                return Err(Guarded::Refused);
+            }
+            m.invites.insert(hash, (parish, expires, uses, sub.to_string()));
+            Ok(())
+        })
     }
     async fn accept_invite(&self, hash: [u8; 32], sub: &str, now: i64) -> std::result::Result<Membership, InviteError> {
         self.with(|m| {
-            let Some((parish, expires, uses)) = m.invites.get_mut(&hash) else { return Err(InviteError::Gone) };
+            let Some((parish, expires, uses, _)) = m.invites.get_mut(&hash) else { return Err(InviteError::Gone) };
             if *expires <= now || *uses <= 0 {
                 return Err(InviteError::Gone);
             }
@@ -152,9 +180,15 @@ impl Store for Memory {
             Ok(Membership { id: parish, name: m.parishes[&parish].0.clone(), role })
         })
     }
-    async fn leave(&self, sub: &str, parish: Uuid) -> Result<()> {
-        self.with(|m| m.members.remove(&(parish, sub.to_string())));
-        Ok(())
+    async fn leave(&self, sub: &str, parish: Uuid) -> std::result::Result<(), Guarded> {
+        self.with(|m| {
+            let key = (parish, sub.to_string());
+            if m.members.get(&key) == Some(&Role::Admin) && m.members.iter().filter(|((p, _), r)| *p == parish && **r == Role::Admin).count() == 1 {
+                return Err(Guarded::Refused);
+            }
+            m.members.remove(&key);
+            Ok(())
+        })
     }
     async fn templates(&self, parish: Uuid) -> Result<Vec<TemplateInfo>> {
         Ok(self.with(|m| {
