@@ -50,4 +50,7 @@ FOLIOLUM_TEST_OWNER_URL=postgres://foliolum_owner:ownerpw@127.0.0.1:55432/foliol
 FOLIOLUM_TEST_APP_URL=postgres://foliolum_app:apppw@127.0.0.1:55432/foliolum cargo test --test pg
 ```
 
+CI uses a Postgres service instead, and the test makes the two roles itself when `FOLIOLUM_TEST_ADMIN_URL` (a
+superuser) is set, so there is no `psql` and no init script.
+
 Its own workspace, so the image builds from this folder alone: `docker build -t foliolum-api .`
