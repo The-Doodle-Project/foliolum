@@ -1,7 +1,9 @@
 //! The Postgres store against a real database made by deploy/doodlessd/db-init/01-roles.sh.
 //! Skipped unless FOLIOLUM_TEST_OWNER_URL and FOLIOLUM_TEST_APP_URL are set (see README.md).
 //! With FOLIOLUM_TEST_ADMIN_URL (a superuser, as CI's Postgres service) the test makes the two roles
-//! itself, the same grants as db-init/01-roles.sh, so no psql is needed.
+//! itself, with the grants of db-init/01-roles.sh (not its connection limits), so no psql is needed. The admin URL must
+//! name the same database as the owner URL. The foliolum-api coverage floor assumes this test ran, so a coverage run
+//! without the three URLs measures lower and a ratchet must only be taken from CI.
 use foliolum_api::pg::{Pg, migrate};
 use foliolum_api::store::{Guarded, InviteError, Role, Store};
 
