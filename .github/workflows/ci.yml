@@ -12,7 +12,7 @@
 # the size caps (size-grandfather.txt only shrinks), cargo-deny, gitleaks, the PII scan, Semgrep,
 # OSV-Scanner, shellcheck and hadolint. One `ci-ok` job reports them all.
 #
-# Runners: the Rust jobs on tdp-linux (amd64, foliolum-cache volume; .github/actions/rust-toolchain); the
+# Runners: the Rust jobs on tdp-linux-foliolum (amd64, foliolum-cache volume; .github/actions/rust-toolchain); the
 # light scans on RUNNER_LIGHT (tdp-k3s-foliolum).
 name: CI
 
@@ -30,7 +30,7 @@ env:
 jobs:
   build-test:
     name: Build and test
-    runs-on: ${{ vars.RUNNER_LINUX || 'tdp-linux' }}
+    runs-on: ${{ vars.RUNNER_LINUX || 'tdp-linux-foliolum' }}
     # A cold runner (no toolchain, empty cache) needs about two hours; a warm one far less.
     # Forgejo runs each job in a fresh container; the foliolum-cache volume on doodlemanage keeps the
     # toolchain, cargo registry and target dir between runs (K3s, TDP-661).
@@ -173,7 +173,7 @@ jobs:
   web:
     name: Web clippy and build
     needs: build-test
-    runs-on: ${{ vars.RUNNER_LINUX || 'tdp-linux' }}
+    runs-on: ${{ vars.RUNNER_LINUX || 'tdp-linux-foliolum' }}
     container:
       image: git.cluster.thedoodleproject.net/fleet/arc-runner:2.338.2-r5
       options: -v foliolum-cache:/home/runner/.cache
@@ -291,7 +291,7 @@ jobs:
   # Saturday full run is mutation.yml.
   mutation:
     name: Changed-line mutation
-    runs-on: ${{ vars.MUTATION_RUNNER || 'tdp-mutation-linux' }}
+    runs-on: ${{ vars.MUTATION_RUNNER || 'tdp-mutation-foliolum' }}
     container:
       image: git.cluster.thedoodleproject.net/fleet/arc-runner:2.338.2-r5
       options: -v foliolum-cache:/home/runner/.cache
