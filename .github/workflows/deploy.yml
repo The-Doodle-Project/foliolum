@@ -102,7 +102,9 @@ jobs:
     name: Build, push and smoke the image
     needs: web
     runs-on: ${{ vars.BUILD_RUNNER || 'tdp-build-foliolum' }}
-    timeout-minutes: 20
+    # 60, not 20: tdp-build-foliolum has no warm cargo cache, so the api image is a cold build (about 15 min
+    # alone, longer beside a mutation job). Runs 86 and 89 hit the old 20-minute cap (TDP-888).
+    timeout-minutes: 60
     # What the edge pulls: the same images, through the cache.
     outputs:
       ref: ${{ steps.ref.outputs.pull_ref }}
