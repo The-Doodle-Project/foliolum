@@ -570,9 +570,7 @@ pub fn start_section(ui: &mut egui::Ui) {
                 if r.clicked() {
                     st.want(Want::OpenTemplate { id: t.id.clone(), name: t.name.clone() });
                 }
-                if (p.is_admin() || t.mine)
-                    && ui.small_button("Delete").on_hover_text(format!("Delete {}", t.name)).clicked()
-                {
+                if (p.is_admin() || t.mine) && ui.small_button("Delete").on_hover_text(format!("Delete {}", t.name)).clicked() {
                     st.want(Want::DeleteTemplate(t.id.clone()));
                 }
             }
