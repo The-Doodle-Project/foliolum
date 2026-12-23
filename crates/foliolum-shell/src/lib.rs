@@ -192,6 +192,9 @@ fn mode_switch(_: &mut DesignApp, ui: &mut egui::Ui) {
 }
 
 #[cfg(test)]
+mod ui_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use designcraft_ui_egui::menus::{Item, menu_tree};
@@ -239,13 +242,12 @@ mod tests {
 
     #[test]
     fn simple_mode_hides_the_menus_and_tools_and_full_mode_shows_everything() {
+        let _mode = ui_tests::mode(true);
         let app = DesignApp::new(designcraft_engine::Session::new(), Default::default());
-        set_simple(true);
         let c = chrome(&app);
         assert!(!c.menu_bar && !c.workspace_menu && !c.toolbar && c.control_bar);
         set_simple(false);
         assert_eq!(chrome(&app), Chrome::ALL);
-        set_simple(true);
     }
 
     #[test]
