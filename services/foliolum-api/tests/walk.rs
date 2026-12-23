@@ -162,7 +162,7 @@ async fn sharing(w: &mut World) {
     assert_eq!(rows.len(), 1);
     assert_eq!(
         list["templates"],
-        json!([{"id": w.template, "name": "Bulletin", "saved_by": "Person founder", "updated": rows[0].updated, "size": BULLETIN.len()}])
+        json!([{"id": w.template, "name": "Bulletin", "saved_by": "Person founder", "updated": rows[0].updated, "size": BULLETIN.len(), "mine": false}])
     );
 
     let (s, got) = api(w, "GET", &format!("/api/templates/{}", w.template), MEMBER, None).await;

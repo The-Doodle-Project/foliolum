@@ -214,6 +214,8 @@ pub struct TemplateInfo {
     pub updated: i64,
     #[serde(default)]
     pub size: i64,
+    #[serde(default)]
+    pub mine: bool,
 }
 
 /// What the dialogs ask the browser half to do; `WebShell` drains these each frame.
@@ -568,7 +570,7 @@ pub fn start_section(ui: &mut egui::Ui) {
                 if r.clicked() {
                     st.want(Want::OpenTemplate { id: t.id.clone(), name: t.name.clone() });
                 }
-                if (p.is_admin() || st.me.as_ref().is_some_and(|m| m.name == t.saved_by))
+                if (p.is_admin() || t.mine)
                     && ui.small_button("Delete").on_hover_text(format!("Delete {}", t.name)).clicked()
                 {
                     st.want(Want::DeleteTemplate(t.id.clone()));

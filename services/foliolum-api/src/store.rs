@@ -47,6 +47,10 @@ pub struct TemplateInfo {
     /// Seconds since 1970.
     pub updated: i64,
     pub size: i64,
+    #[serde(skip)]
+    pub saved_by_sub: String,
+    /// Whether the caller saved it last. Set by the list handler.
+    pub mine: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +206,8 @@ impl Store for Memory {
                     saved_by: m.users.get(&t.saved_by_sub).map(|u| u.1.clone()).unwrap_or_default(),
                     updated: *at,
                     size: t.document.len() as i64,
+                    saved_by_sub: t.saved_by_sub.clone(),
+                    mine: false,
                 })
                 .collect();
             v.sort_by(|a, b| a.name.cmp(&b.name));
