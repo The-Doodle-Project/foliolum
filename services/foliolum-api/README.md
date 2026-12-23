@@ -35,6 +35,18 @@ Storage is Postgres (`src/pg.rs`, `migrations/`), as the least-privilege `foliol
 schema's owner `foliolum_owner` runs the migrations at start. Both roles come from
 `deploy/doodlessd/db-init/01-roles.sh`. Configuration is environment only (`src/main.rs`).
 
+## What it reports
+
+With `OTEL_EXPORTER_OTLP_ENDPOINT` set (nothing is sent without it), traces, logs and, every 60 seconds,
+one measure of our own (`src/measures.rs`):
+
+- `foliolum.saves`, a counter with `result` = `ok` or `error`: shared templates saved, and saves lost to a
+  fault on our side (a 5xx). Saves we turn down (4xx) are not counted.
+
+People's documents stay on their own computers, so the backend has no count of open documents or live-edit
+connections and reports neither. The backup container (`deploy/backup`) sends `backup.last_success.timestamp`
+as service `foliolum-backup` after each good backup.
+
 ## Tests
 
 `cargo test` here runs the store-independent tests and the whole HTTP API on an in-memory store,

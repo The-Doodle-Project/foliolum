@@ -1,6 +1,7 @@
 //! Foliolum's backend, served same-origin at app.foliolum.app/api (the app image's nginx passes
 //! `/api/` here). See `README.md` beside this crate.
 pub mod auth;
+pub mod measures;
 pub mod pg;
 pub mod proofread;
 pub mod store;
@@ -24,6 +25,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use auth::{Caller, Verifier};
+use measures::Measures;
 use proofread::{Ai, AiError};
 use store::{Guarded, InviteError, Role, Store};
 
@@ -65,6 +67,8 @@ pub struct App<S, A> {
     pub verifier: Verifier,
     /// None when no relay is configured: proofreading answers 503.
     pub ai: Option<A>,
+    /// Goes nowhere unless telemetry was set up first (`telemetry::init`).
+    pub measures: Measures,
     proofreads: Mutex<HashMap<String, VecDeque<Instant>>>,
     in_flight: Arc<tokio::sync::Semaphore>,
     jobs: Mutex<HashMap<Uuid, Job>>,
@@ -76,6 +80,7 @@ impl<S: Store, A: Ai> App<S, A> {
             store,
             verifier,
             ai,
+            measures: Measures::new(&opentelemetry::global::meter("foliolum-api")),
             proofreads: Mutex::default(),
             in_flight: Arc::new(tokio::sync::Semaphore::new(limits::PROOFREADS_AT_ONCE)),
             jobs: Mutex::default(),
@@ -171,13 +176,14 @@ pub fn router<S: Store, A: Ai>(app: Arc<App<S, A>>) -> Router {
         .route("/api/parishes/{id}/membership", delete(leave::<S, A>))
         .route("/api/invites/accept", post(accept_invite::<S, A>))
         .route(
-            "/api/parishes/{id}/templates",
+            measures::TEMPLATES,
             get(list_templates::<S, A>).post(put_template::<S, A>).layer(DefaultBodyLimit::max(limits::TEMPLATE_BYTES * 4 / 3 + 64 * 1024)),
         )
         .route("/api/templates/{id}", get(get_template::<S, A>).delete(delete_template::<S, A>))
         .route("/api/proofread", post(proofread::<S, A>).layer(DefaultBodyLimit::max(64 * 1024)))
         .route("/api/proofread/{id}", get(proofread_job::<S, A>))
-        .route_layer(middleware::from_fn_with_state(app.clone(), authenticate::<S, A>));
+        .route_layer(middleware::from_fn_with_state(app.clone(), authenticate::<S, A>))
+        .route_layer(middleware::from_fn_with_state(app.measures.clone(), measures::count_saves));
     Router::new()
         .route("/api/health", get(|| async { "ok\n" }))
         .route("/api/ready", get(ready::<S, A>))
