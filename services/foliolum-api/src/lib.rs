@@ -273,14 +273,19 @@ async fn put_template<S: Store, A: Ai>(
     Path(id): Path<Uuid>,
     Json(b): Json<TemplateBody>,
 ) -> Res<Json<Value>> {
-    member(&app, &c.sub, id).await?;
+    let role = member(&app, &c.sub, id).await?;
     let n = name(&b.name, "template")?;
     let doc = STANDARD.decode(b.document.as_bytes()).map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "The template didn't arrive whole."))?;
     if doc.is_empty() || doc.len() > limits::TEMPLATE_BYTES {
         return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, format!("A template can be up to {} MB.", limits::TEMPLATE_BYTES >> 20)));
     }
     let existing = app.store.templates(id).await.map_err(internal)?;
-    if !existing.iter().any(|t| t.name == n) && existing.len() >= limits::TEMPLATES_PER_PARISH {
+    // The delete rule, for replacing too (#98): otherwise a member overwrites a template and then may delete it.
+    let same = existing.iter().find(|t| t.name == n);
+    if role == Role::Member && same.is_some_and(|t| t.saved_by_sub != c.sub) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Someone else saved a template with that name. Pick another name, or ask a parish admin."));
+    }
+    if same.is_none() && existing.len() >= limits::TEMPLATES_PER_PARISH {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             format!("A parish can keep up to {} templates. Delete one first.", limits::TEMPLATES_PER_PARISH),
