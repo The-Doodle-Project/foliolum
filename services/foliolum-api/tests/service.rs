@@ -60,7 +60,8 @@ impl Running {
     }
 
     fn terminate(&self) {
-        assert!(Command::new("kill").args(["-TERM", &self.0.id().to_string()]).status().unwrap().success());
+        // The shell's own kill: a slim image has no kill program.
+        assert!(Command::new("sh").args(["-c", &format!("kill -TERM {}", self.0.id())]).status().unwrap().success());
     }
 }
 
