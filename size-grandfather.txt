@@ -17,9 +17,6 @@ complexity crates/foliolum-pub/src/quill.rs::char_style
 complexity crates/foliolum-pub/src/quill.rs::parse
 complexity crates/foliolum-pub/src/tables.rs::paint_table
 complexity crates/foliolum-pub/src/tables.rs::table_frame
-complexity services/foliolum-api/src/auth.rs::key
-complexity services/foliolum-api/src/pg.rs::migrate
-complexity services/foliolum-api/src/proofread.rs::complete
 complexity xtask/src/gate.rs::run_file
 complexity xtask/src/main.rs::run_gate
 complexity xtask/src/pubwork.rs::compare

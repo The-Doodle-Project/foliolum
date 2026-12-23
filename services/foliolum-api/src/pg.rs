@@ -52,13 +52,18 @@ pub async fn migrate(config: &tokio_postgres::Config) -> Result<()> {
         .await
         .map_err(err)?;
     for (name, sql) in MIGRATIONS {
-        let done = client.query_opt("select 1 from schema_migrations where name = $1", &[name]).await.map_err(err)?.is_some();
-        if done {
-            continue;
-        }
-        client.batch_execute(&format!("begin; {sql}; insert into schema_migrations (name) values ('{name}'); commit;")).await.map_err(err)?;
-        tracing::info!("applied migration {name}");
+        apply(&client, name, sql).await?;
     }
+    Ok(())
+}
+
+/// Applies one migration and records it, in one transaction, unless it is recorded already.
+async fn apply(client: &tokio_postgres::Client, name: &str, sql: &str) -> Result<()> {
+    if client.query_opt("select 1 from schema_migrations where name = $1", &[&name]).await.map_err(err)?.is_some() {
+        return Ok(());
+    }
+    client.batch_execute(&format!("begin; {sql}; insert into schema_migrations (name) values ('{name}'); commit;")).await.map_err(err)?;
+    tracing::info!("applied migration {name}");
     Ok(())
 }
 
