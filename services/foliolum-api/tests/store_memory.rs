@@ -116,3 +116,13 @@ async fn the_last_admin_cannot_leave_but_anyone_else_can() {
     // Someone who is not in the parish at all just has nothing to leave.
     s.leave("nobody", p).await.unwrap();
 }
+
+/// #93: a name that is an email (written by an older build) is never returned to other members.
+#[tokio::test]
+async fn an_email_stored_as_a_name_is_not_returned() {
+    let s = Memory::default();
+    s.upsert_user("a", "a@x.org", "a@x.org").await.unwrap();
+    let p = s.create_parish("a", "P").await.unwrap().id;
+    s.put_template(p, "a", "Bulletin", b"1", 10).await.unwrap();
+    assert_eq!(s.templates(p).await.unwrap()[0].saved_by, "");
+}

@@ -205,7 +205,7 @@ impl Store for Pg {
             .client()
             .await?
             .query(
-                "select t.id, t.name, coalesce(u.name, ''), extract(epoch from t.updated_at)::bigint, length(t.document)::bigint, t.saved_by
+                "select t.id, t.name, case when u.name like '%@%' then '' else coalesce(u.name, '') end, extract(epoch from t.updated_at)::bigint, length(t.document)::bigint, t.saved_by
                  from templates t left join users u on u.sub = t.saved_by where t.parish_id = $1 order by t.name",
                 &[&parish],
             )

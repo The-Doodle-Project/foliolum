@@ -131,5 +131,9 @@ async fn migration_0002_blanks_an_email_stored_as_a_name() {
     let (client, conn) = tokio_postgres::connect(&owner, tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(conn);
     client.batch_execute(include_str!("../migrations/0002_no_email_as_name.sql")).await.unwrap();
+    let stored = client.query_one("select name from users where sub = $1", &[&sub]).await.unwrap();
+    assert_eq!(stored.get::<_, String>(0), "");
+    // An older image writes the email again after the migration: the list still never returns it.
+    s.upsert_user(&sub, "m@example.org", "m@example.org").await.unwrap();
     assert_eq!(s.templates(p.id).await.unwrap()[0].saved_by, "");
 }
