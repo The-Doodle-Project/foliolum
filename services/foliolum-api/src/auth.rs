@@ -116,13 +116,8 @@ impl Verifier {
         if c.sub.is_empty() {
             return None;
         }
-        let name = if !c.name.is_empty() {
-            c.name
-        } else if !c.preferred_username.is_empty() {
-            c.preferred_username
-        } else {
-            c.email.clone()
-        };
+        // Other parish members see this name, so an email is never used as one (#93). Empty means no name.
+        let name = [c.name, c.preferred_username].into_iter().find(|n| !n.is_empty() && !n.contains('@')).unwrap_or_default();
         Some(Caller { sub: c.sub, email: c.email, name: name.chars().take(120).collect() })
     }
 }

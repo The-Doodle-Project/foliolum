@@ -253,7 +253,11 @@ async fn leave<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Ca
 
 async fn list_templates<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>, Path(id): Path<Uuid>) -> Res<Json<Value>> {
     member(&app, &c.sub, id).await?;
-    Ok(Json(json!({"templates": app.store.templates(id).await.map_err(internal)?})))
+    let mut templates = app.store.templates(id).await.map_err(internal)?;
+    for t in &mut templates {
+        t.mine = t.saved_by_sub == c.sub;
+    }
+    Ok(Json(json!({"templates": templates})))
 }
 
 #[derive(Deserialize)]

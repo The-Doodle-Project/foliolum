@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use crate::store::{Guarded, InviteError, Membership, Result, Role, Store, Template, TemplateInfo};
 
-const MIGRATIONS: &[(&str, &str)] = &[("0001_init", include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(&str, &str)] =
+    &[("0001_init", include_str!("../migrations/0001_init.sql")), ("0002_no_email_as_name", include_str!("../migrations/0002_no_email_as_name.sql"))];
 
 trait Detail {
     fn detail(&self) -> String;
@@ -204,13 +205,24 @@ impl Store for Pg {
             .client()
             .await?
             .query(
-                "select t.id, t.name, coalesce(u.name, ''), extract(epoch from t.updated_at)::bigint, length(t.document)::bigint
+                "select t.id, t.name, case when u.name like '%@%' then '' else coalesce(u.name, '') end, extract(epoch from t.updated_at)::bigint, length(t.document)::bigint, t.saved_by
                  from templates t left join users u on u.sub = t.saved_by where t.parish_id = $1 order by t.name",
                 &[&parish],
             )
             .await
             .map_err(err)?;
-        Ok(rows.iter().map(|r| TemplateInfo { id: r.get(0), name: r.get(1), saved_by: r.get(2), updated: r.get(3), size: r.get(4) }).collect())
+        Ok(rows
+            .iter()
+            .map(|r| TemplateInfo {
+                id: r.get(0),
+                name: r.get(1),
+                saved_by: r.get(2),
+                updated: r.get(3),
+                size: r.get(4),
+                saved_by_sub: r.get(5),
+                mine: false,
+            })
+            .collect())
     }
 
     async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64) -> Result<Uuid> {

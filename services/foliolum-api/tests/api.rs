@@ -85,6 +85,9 @@ async fn a_parish_shares_templates_with_the_people_it_invites() {
     let (_, list) = call(&app, "GET", &format!("/api/parishes/{pid}/templates"), Some(&a), None).await;
     assert_eq!(list["templates"].as_array().unwrap().len(), 1);
     assert_eq!(list["templates"][0]["saved_by"], "Person a");
+    assert_eq!(list["templates"][0]["mine"], true);
+    let (_, as_b) = call(&app, "GET", &format!("/api/parishes/{pid}/templates"), Some(&b), None).await;
+    assert_eq!(as_b["templates"][0]["mine"], false);
     let (s, got) = call(&app, "GET", &format!("/api/templates/{tid}"), Some(&b), None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(got["document"], doc);

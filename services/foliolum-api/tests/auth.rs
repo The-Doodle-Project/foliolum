@@ -86,7 +86,7 @@ async fn an_unknown_key_id_fetches_the_jwks_at_most_once_a_minute() {
 }
 
 #[tokio::test]
-async fn the_name_is_the_name_claim_then_the_username_then_the_email() {
+async fn the_name_is_the_name_claim_then_the_username_and_never_an_email() {
     let (url, _) = jwks_server(json!({"keys": [rsa_jwk("k1")]})).await;
     let v = Verifier::new(ISS, AUD, &url);
     let name = |claims: Value| {
@@ -97,5 +97,8 @@ async fn the_name_is_the_name_claim_then_the_username_then_the_email() {
     let all = json!({"name": "Ann Smith", "preferred_username": "asmith", "email": "a@example.org"});
     assert_eq!(name(all).await.as_deref(), Some("Ann Smith"));
     assert_eq!(name(json!({"preferred_username": "asmith", "email": "a@example.org"})).await.as_deref(), Some("asmith"));
-    assert_eq!(name(json!({"email": "a@example.org"})).await.as_deref(), Some("a@example.org"));
+    assert_eq!(name(json!({"email": "a@example.org"})).await.as_deref(), Some(""));
+    let email_as_name = json!({"name": "a@example.org", "preferred_username": "asmith", "email": "a@example.org"});
+    assert_eq!(name(email_as_name).await.as_deref(), Some("asmith"));
+    assert_eq!(name(json!({"preferred_username": "a@example.org"})).await.as_deref(), Some(""));
 }

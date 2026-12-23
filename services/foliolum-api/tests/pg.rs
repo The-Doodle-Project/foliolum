@@ -36,18 +36,25 @@ async fn make_roles(admin_url: &str, owner: &str, app: &str) {
     client.batch_execute(&sql).await.unwrap();
 }
 
+/// The roles (when an admin URL is given) and the schema. One test at a time: the tests share a database.
+async fn set_up(owner: &str, app: &str) {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _held = LOCK.lock().await;
+    if let Ok(admin) = std::env::var("FOLIOLUM_TEST_ADMIN_URL") {
+        make_roles(&admin, owner, app).await;
+    }
+    migrate(&owner.parse().unwrap()).await.unwrap();
+}
+
 #[tokio::test]
 async fn the_postgres_store_keeps_parishes_and_templates() {
     let Some((owner, app_url)) = urls() else {
         eprintln!("skipped: no FOLIOLUM_TEST_OWNER_URL / FOLIOLUM_TEST_APP_URL");
         return;
     };
-    if let Ok(admin) = std::env::var("FOLIOLUM_TEST_ADMIN_URL") {
-        make_roles(&admin, &owner, &app_url).await;
-    }
+    set_up(&owner, &app_url).await;
     let owner_config: tokio_postgres::Config = owner.parse().unwrap();
-    migrate(&owner_config).await.unwrap();
-    migrate(&owner_config).await.unwrap(); // applying twice is a no-op
+    migrate(&owner_config).await.unwrap(); // applying again is a no-op
     let s = Pg::new(app_url.parse().unwrap()).unwrap();
     assert!(s.ready().await);
     let tag = uuid::Uuid::new_v4().simple().to_string();
@@ -76,6 +83,7 @@ async fn the_postgres_store_keeps_parishes_and_templates() {
     let id = s.put_template(p.id, &b, "Bulletin", b"one", now).await.unwrap();
     assert_eq!(s.put_template(p.id, &a, "Bulletin", b"two!", now + 5).await.unwrap(), id, "same name replaces");
     let list = s.templates(p.id).await.unwrap();
+    assert_eq!(list[0].saved_by_sub, a);
     assert_eq!((list.len(), list[0].saved_by.as_str(), list[0].size, list[0].updated), (1, "Ann B", 4, now + 5));
     let t = s.template(id).await.unwrap().unwrap();
     assert_eq!((t.parish, t.document.as_slice(), t.saved_by_sub.as_str()), (p.id, b"two!".as_slice(), a.as_str()));
@@ -105,4 +113,27 @@ async fn the_postgres_store_keeps_parishes_and_templates() {
     tokio::spawn(conn);
     assert!(client.batch_execute("create table nope (x int)").await.is_err());
     assert!(client.batch_execute("drop table templates").await.is_err());
+}
+
+/// #93: names that are emails, stored before the fix, are blanked by migration 0002; real names stay.
+#[tokio::test]
+async fn migration_0002_blanks_an_email_stored_as_a_name() {
+    let Some((owner, app_url)) = urls() else {
+        eprintln!("skipped: no FOLIOLUM_TEST_OWNER_URL / FOLIOLUM_TEST_APP_URL");
+        return;
+    };
+    set_up(&owner, &app_url).await;
+    let s = Pg::new(app_url.parse().unwrap()).unwrap();
+    let sub = format!("m-{}", uuid::Uuid::new_v4().simple());
+    s.upsert_user(&sub, "m@example.org", "m@example.org").await.unwrap();
+    let p = s.create_parish(&sub, "St Brigid's").await.unwrap();
+    s.put_template(p.id, &sub, "Bulletin", b"one", 1_900_000_000).await.unwrap();
+    let (client, conn) = tokio_postgres::connect(&owner, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    client.batch_execute(include_str!("../migrations/0002_no_email_as_name.sql")).await.unwrap();
+    let stored = client.query_one("select name from users where sub = $1", &[&sub]).await.unwrap();
+    assert_eq!(stored.get::<_, String>(0), "");
+    // An older image writes the email again after the migration: the list still never returns it.
+    s.upsert_user(&sub, "m@example.org", "m@example.org").await.unwrap();
+    assert_eq!(s.templates(p.id).await.unwrap()[0].saved_by, "");
 }
