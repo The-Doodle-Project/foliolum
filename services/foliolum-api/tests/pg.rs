@@ -218,7 +218,7 @@ async fn a_refused_write_says_why_without_the_row_and_leaves_nothing() {
     let e = s.create_parish(&stranger, "St Brigid's").await.unwrap_err();
     assert!(e.starts_with("23503: ") && !e.contains(&stranger), "a foreign key violation: {e}");
     assert_eq!(s.parishes_created(&stranger).await.unwrap(), 0);
-    let e = s.put_template(p, &stranger, "Bulletin", b"x", 1).await.unwrap_err();
+    let e = s.put_template(p, &stranger, "Bulletin", b"x", 1, true).await.unwrap_err();
     assert!(e.starts_with("23503: ") && !e.contains(&stranger), "{e}");
     assert!(s.templates(p).await.unwrap().is_empty());
 

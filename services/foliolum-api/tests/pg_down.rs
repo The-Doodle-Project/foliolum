@@ -35,7 +35,7 @@ async fn a_database_that_is_down_is_an_error_from_every_call() {
         ("parishes_created", s.parishes_created("a").await.err()),
         ("create_parish", s.create_parish("a", "St Brigid's").await.err()),
         ("templates", s.templates(id).await.err()),
-        ("put_template", s.put_template(id, "a", "Bulletin", b"x", 1).await.err()),
+        ("put_template", s.put_template(id, "a", "Bulletin", b"x", 1, true).await.err()),
         ("template", s.template(id).await.err()),
         ("delete_template", s.delete_template(id).await.err()),
         ("migrate", migrate(&nowhere()).await.err()),
