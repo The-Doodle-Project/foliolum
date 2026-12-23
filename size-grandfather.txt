@@ -34,10 +34,8 @@ fn crates/foliolum-pub/src/lib.rs::place
 fn crates/foliolum-pub/src/lib.rs::text_frame
 fn crates/foliolum-pub/src/lib.rs::wordart_frame
 fn crates/foliolum-pub/src/metafile.rs::emf_draw
-fn crates/foliolum-pub/src/paths.rs::decode
 fn crates/foliolum-pub/src/quill.rs::parse
 fn crates/foliolum-pub/src/tables.rs::table_frame
-fn crates/foliolum-shell/src/icons.rs::paint
 fn xtask/src/gate.rs::run_file
 fn xtask/src/main.rs::run_gate
 fn xtask/src/synth.rs::demo_plan

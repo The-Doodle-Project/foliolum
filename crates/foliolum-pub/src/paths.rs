@@ -32,11 +32,8 @@ fn elements(raw: &[u8], size: u16) -> Result<&[u8], &'static str> {
     raw.get(6..end).filter(|_| end == raw.len()).ok_or("array length does not match its count")
 }
 
-fn decode(sh: &EShape, frame: Rect, warnings: &mut Vec<String>) -> Result<PathData, &'static str> {
-    let raw = sh.complex.get(&0x0145).ok_or("vertices are missing")?;
-    let vertices = elements(raw, 8)?;
-    let raw = sh.complex.get(&0x0146).ok_or("segment records are missing")?;
-    let segments = elements(raw, 2)?;
+/// The vertices, scaled from the shape's own coordinates into `frame`.
+fn points(sh: &EShape, frame: Rect, vertices: &[u8]) -> Result<Vec<Point>, &'static str> {
     let coordinate = |key, default| f64::from(sh.prop(key).unwrap_or(default) as i32);
     let (left, top) = (coordinate(0x0140, 0), coordinate(0x0141, 0));
     let (width, height) = (coordinate(0x0142, 21_600) - left, coordinate(0x0143, 21_600) - top);
@@ -60,7 +57,15 @@ fn decode(sh: &EShape, frame: Rect, warnings: &mut Vec<String>) -> Result<PathDa
         }
         points.push(point);
     }
-    let mut points = points.into_iter();
+    Ok(points)
+}
+
+fn decode(sh: &EShape, frame: Rect, warnings: &mut Vec<String>) -> Result<PathData, &'static str> {
+    let raw = sh.complex.get(&0x0145).ok_or("vertices are missing")?;
+    let vertices = elements(raw, 8)?;
+    let raw = sh.complex.get(&0x0146).ok_or("segment records are missing")?;
+    let segments = elements(raw, 2)?;
+    let mut points = points(sh, frame, vertices)?.into_iter();
     let mut path = BezPath::new();
     let mut current = false;
     let mut drawable = false;
