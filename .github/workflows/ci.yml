@@ -442,6 +442,8 @@ jobs:
           ((${#files[@]})) || { echo "no shell scripts found" >&2; exit 1; }
           echo "shellcheck: ${#files[@]} scripts"
           shellcheck --severity=style "${files[@]}"
+      - name: Backup script (stand-ins for the database, bucket and collector)
+        run: sh deploy/backup/test.sh
       - name: hadolint (checksum pinned)
         run: |
           set -euo pipefail
