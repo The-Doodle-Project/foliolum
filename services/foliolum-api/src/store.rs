@@ -101,7 +101,15 @@ pub trait Store: Send + Sync + 'static {
     fn leave(&self, sub: &str, parish: Uuid) -> impl Future<Output = std::result::Result<(), Guarded>> + Send;
     fn templates(&self, parish: Uuid) -> impl Future<Output = Result<Vec<TemplateInfo>>> + Send;
     /// Saves a template under `name`, replacing the parish's template of that name.
-    fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64) -> impl Future<Output = Result<Uuid>> + Send;
+    fn put_template(
+        &self,
+        parish: Uuid,
+        sub: &str,
+        name: &str,
+        document: &[u8],
+        now: i64,
+        any: bool,
+    ) -> impl Future<Output = Result<Option<Uuid>>> + Send;
     fn template(&self, id: Uuid) -> impl Future<Output = Result<Option<Template>>> + Send;
     fn delete_template(&self, id: Uuid) -> impl Future<Output = Result<()>> + Send;
     fn ready(&self) -> impl Future<Output = bool> + Send;
@@ -215,11 +223,15 @@ impl Store for Memory {
             v
         }))
     }
-    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64) -> Result<Uuid> {
+    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> Result<Option<Uuid>> {
         Ok(self.with(|m| {
-            let id = m.templates.iter().find(|(_, (t, _))| t.parish == parish && t.name == name).map(|(id, _)| *id).unwrap_or_else(Uuid::new_v4);
+            let found = m.templates.iter().find(|(_, (t, _))| t.parish == parish && t.name == name);
+            if !any && found.is_some_and(|(_, (t, _))| t.saved_by_sub != sub) {
+                return None;
+            }
+            let id = found.map(|(id, _)| *id).unwrap_or_else(Uuid::new_v4);
             m.templates.insert(id, (Template { parish, name: name.into(), saved_by_sub: sub.into(), document: document.to_vec() }, now));
-            id
+            Some(id)
         }))
     }
     async fn template(&self, id: Uuid) -> Result<Option<Template>> {

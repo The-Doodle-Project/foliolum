@@ -58,12 +58,12 @@ async fn an_invite_ends_when_it_expires_or_runs_out() {
 async fn a_template_name_is_unique_within_its_parish_only() {
     let s = Memory::default();
     let (p, q) = (s.create_parish("a", "P").await.unwrap().id, s.create_parish("a", "Q").await.unwrap().id);
-    let first = s.put_template(p, "a", "Bulletin", b"1", 10).await.unwrap();
-    let other_parish = s.put_template(q, "a", "Bulletin", b"2", 11).await.unwrap();
-    let other_name = s.put_template(p, "a", "Flyer", b"3", 12).await.unwrap();
+    let first = s.put_template(p, "a", "Bulletin", b"1", 10, true).await.unwrap().unwrap();
+    let other_parish = s.put_template(q, "a", "Bulletin", b"2", 11, true).await.unwrap().unwrap();
+    let other_name = s.put_template(p, "a", "Flyer", b"3", 12, true).await.unwrap().unwrap();
     assert_ne!(first, other_parish);
     assert_ne!(first, other_name);
-    assert_eq!(s.put_template(p, "a", "Bulletin", b"4", 13).await.unwrap(), first);
+    assert_eq!(s.put_template(p, "a", "Bulletin", b"4", 13, true).await.unwrap().unwrap(), first);
     assert_eq!(s.template(first).await.unwrap().unwrap().document, b"4");
     assert_eq!(s.template(other_parish).await.unwrap().unwrap().document, b"2");
     assert_eq!(s.templates(p).await.unwrap().len(), 2);
@@ -73,8 +73,8 @@ async fn a_template_name_is_unique_within_its_parish_only() {
 async fn deleting_a_template_removes_it() {
     let s = Memory::default();
     let p = s.create_parish("a", "P").await.unwrap().id;
-    let id = s.put_template(p, "a", "Bulletin", b"1", 10).await.unwrap();
-    let keep = s.put_template(p, "a", "Flyer", b"1", 10).await.unwrap();
+    let id = s.put_template(p, "a", "Bulletin", b"1", 10, true).await.unwrap().unwrap();
+    let keep = s.put_template(p, "a", "Flyer", b"1", 10, true).await.unwrap().unwrap();
     s.delete_template(id).await.unwrap();
     assert!(s.template(id).await.unwrap().is_none());
     assert!(s.template(keep).await.unwrap().is_some());
@@ -117,12 +117,24 @@ async fn the_last_admin_cannot_leave_but_anyone_else_can() {
     s.leave("nobody", p).await.unwrap();
 }
 
+/// #98: the write itself refuses to replace someone else's template, unless an admin is saving.
+#[tokio::test]
+async fn only_the_saver_or_an_admin_replaces_a_template() {
+    let s = Memory::default();
+    let p = s.create_parish("a", "P").await.unwrap().id;
+    let id = s.put_template(p, "a", "Bulletin", b"1", 10, false).await.unwrap().unwrap();
+    assert_eq!(s.put_template(p, "b", "Bulletin", b"2", 11, false).await.unwrap(), None);
+    assert_eq!(s.template(id).await.unwrap().unwrap().document, b"1");
+    assert_eq!(s.put_template(p, "a", "Bulletin", b"3", 12, false).await.unwrap(), Some(id));
+    assert_eq!(s.put_template(p, "b", "Bulletin", b"4", 13, true).await.unwrap(), Some(id));
+}
+
 /// #93: a name that is an email (written by an older build) is never returned to other members.
 #[tokio::test]
 async fn an_email_stored_as_a_name_is_not_returned() {
     let s = Memory::default();
     s.upsert_user("a", "a@x.org", "a@x.org").await.unwrap(); // scan:allow (made-up fixture)
     let p = s.create_parish("a", "P").await.unwrap().id;
-    s.put_template(p, "a", "Bulletin", b"1", 10).await.unwrap();
+    s.put_template(p, "a", "Bulletin", b"1", 10, true).await.unwrap().unwrap();
     assert_eq!(s.templates(p).await.unwrap()[0].saved_by, "");
 }

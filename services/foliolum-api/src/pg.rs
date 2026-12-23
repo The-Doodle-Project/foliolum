@@ -225,19 +225,20 @@ impl Store for Pg {
             .collect())
     }
 
-    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64) -> Result<Uuid> {
+    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> Result<Option<Uuid>> {
         let row = self
             .client()
             .await?
-            .query_one(
+            .query_opt(
                 "insert into templates (id, parish_id, name, saved_by, updated_at, document) values ($1, $2, $3, $4, to_timestamp($5::bigint), $6)
                  on conflict (parish_id, name) do update set saved_by = excluded.saved_by, updated_at = excluded.updated_at, document = excluded.document
+                 where $7 or templates.saved_by = excluded.saved_by
                  returning id",
-                &[&Uuid::new_v4(), &parish, &name, &sub, &now, &document],
+                &[&Uuid::new_v4(), &parish, &name, &sub, &now, &document, &any],
             )
             .await
             .map_err(err)?;
-        Ok(row.get(0))
+        Ok(row.map(|r| r.get(0)))
     }
 
     async fn template(&self, id: Uuid) -> Result<Option<Template>> {

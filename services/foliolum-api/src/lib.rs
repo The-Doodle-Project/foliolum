@@ -280,18 +280,19 @@ async fn put_template<S: Store, A: Ai>(
         return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, format!("A template can be up to {} MB.", limits::TEMPLATE_BYTES >> 20)));
     }
     let existing = app.store.templates(id).await.map_err(internal)?;
-    // The delete rule, for replacing too (#98): otherwise a member overwrites a template and then may delete it.
     let same = existing.iter().find(|t| t.name == n);
-    if role == Role::Member && same.is_some_and(|t| t.saved_by_sub != c.sub) {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "Someone else saved a template with that name. Pick another name, or ask a parish admin."));
-    }
     if same.is_none() && existing.len() >= limits::TEMPLATES_PER_PARISH {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             format!("A parish can keep up to {} templates. Delete one first.", limits::TEMPLATES_PER_PARISH),
         ));
     }
-    let tid = app.store.put_template(id, &c.sub, &n, &doc, now()).await.map_err(internal)?;
+    // The delete rule, for replacing too (#98): otherwise a member overwrites a template and then may delete it.
+    // The store checks it in the write itself, so two members saving at once can't get past it.
+    let saved = app.store.put_template(id, &c.sub, &n, &doc, now(), role != Role::Member).await.map_err(internal)?;
+    let tid = saved.ok_or_else(|| {
+        ApiError::new(StatusCode::FORBIDDEN, "Someone else saved a template with that name. Pick another name, or ask a parish admin.")
+    })?;
     Ok(Json(json!({"id": tid, "name": n})))
 }
 

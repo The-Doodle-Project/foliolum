@@ -80,8 +80,9 @@ async fn the_postgres_store_keeps_parishes_and_templates() {
     assert!(matches!(s.accept_invite(h7, &a, now).await, Err(InviteError::Gone)), "used up");
     assert_eq!(s.memberships(&b).await.unwrap()[0].name, "St Brigid's");
 
-    let id = s.put_template(p.id, &b, "Bulletin", b"one", now).await.unwrap();
-    assert_eq!(s.put_template(p.id, &a, "Bulletin", b"two!", now + 5).await.unwrap(), id, "same name replaces");
+    let id = s.put_template(p.id, &b, "Bulletin", b"one", now, true).await.unwrap().unwrap();
+    assert_eq!(s.put_template(p.id, &a, "Bulletin", b"two!", now + 5, true).await.unwrap().unwrap(), id, "same name replaces");
+    assert_eq!(s.put_template(p.id, "someone-else", "Bulletin", b"no", now + 6, false).await.unwrap(), None, "not theirs");
     let list = s.templates(p.id).await.unwrap();
     assert_eq!(list[0].saved_by_sub, a);
     assert_eq!((list.len(), list[0].saved_by.as_str(), list[0].size, list[0].updated), (1, "Ann B", 4, now + 5));
@@ -127,7 +128,7 @@ async fn migration_0002_blanks_an_email_stored_as_a_name() {
     let sub = format!("m-{}", uuid::Uuid::new_v4().simple());
     s.upsert_user(&sub, "m@example.org", "m@example.org").await.unwrap();
     let p = s.create_parish(&sub, "St Brigid's").await.unwrap();
-    s.put_template(p.id, &sub, "Bulletin", b"one", 1_900_000_000).await.unwrap();
+    s.put_template(p.id, &sub, "Bulletin", b"one", 1_900_000_000, true).await.unwrap().unwrap();
     let (client, conn) = tokio_postgres::connect(&owner, tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(conn);
     client.batch_execute(include_str!("../migrations/0002_no_email_as_name.sql")).await.unwrap();
