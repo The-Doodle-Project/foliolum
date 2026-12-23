@@ -121,7 +121,7 @@ async fn the_last_admin_cannot_leave_but_anyone_else_can() {
 #[tokio::test]
 async fn an_email_stored_as_a_name_is_not_returned() {
     let s = Memory::default();
-    s.upsert_user("a", "a@x.org", "a@x.org").await.unwrap();
+    s.upsert_user("a", "a@x.org", "a@x.org").await.unwrap(); // scan:allow (made-up fixture)
     let p = s.create_parish("a", "P").await.unwrap().id;
     s.put_template(p, "a", "Bulletin", b"1", 10).await.unwrap();
     assert_eq!(s.templates(p).await.unwrap()[0].saved_by, "");
