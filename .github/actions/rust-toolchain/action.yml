@@ -57,13 +57,18 @@ runs:
         RUSTUP_VERSION: ${{ inputs.rustup-version }}
         RUSTUP_INIT_SHA256: ${{ inputs.rustup-init-sha256 }}
         TRUNK_VERSION: ${{ inputs.trunk-version }}
+        MUTANTS: ${{ inputs.mutants }}
       run: |
         set -euo pipefail
         export CARGO_HOME="$HOME/.cache/foliolum-cargo" RUSTUP_HOME="$HOME/.cache/foliolum-rustup"
+        # Mutation jobs run beside "Build and test" on the same volume. A shared target directory
+        # makes one wait on the other's build lock until the mutation baseline times out.
+        target="$HOME/.cache/foliolum-target"
+        if [[ "$MUTANTS" == "true" ]]; then target="$HOME/.cache/foliolum-target-mutants"; fi
         {
           echo "CARGO_HOME=$CARGO_HOME"
           echo "RUSTUP_HOME=$RUSTUP_HOME"
-          echo "CARGO_TARGET_DIR=$HOME/.cache/foliolum-target"
+          echo "CARGO_TARGET_DIR=$target"
         } >> "$GITHUB_ENV"
         echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
         export PATH="$CARGO_HOME/bin:$PATH"
