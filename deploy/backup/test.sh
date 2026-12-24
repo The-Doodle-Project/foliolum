@@ -1,0 +1,115 @@
+#!/bin/sh
+# Runs backup.sh against stand-ins for pg_dump, restic, curl and date, and checks what it stores and
+# reports. No database, bucket or network: `sh deploy/backup/test.sh`.
+set -eu
+here="$(cd "$(dirname "$0")" && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/bin"
+
+# shellcheck disable=SC2016 # the stub expands it, not this shell
+printf '#!/bin/sh\necho dump\nexit "${PGDUMP_EXIT:-0}"\n' > "$work/bin/pg_dump"
+# Like restic: --stdin stores whatever arrives; --stdin-from-command stores only if the command succeeds.
+cat > "$work/bin/restic" <<'STUB'
+#!/bin/sh
+if [ "$1" = forget ]; then echo "$*" >> "$FORGET_LOG"; exit "${FORGET_EXIT:-0}"; fi
+if [ "$1" = backup ]; then
+  case " $* " in
+    *" --stdin-from-command "*)
+      while [ "$1" != -- ]; do shift; done
+      shift
+      data="$("$@")" || exit 1 ;;
+    *) data="$(cat)" ;;
+  esac
+  [ "${RESTIC_EXIT:-0}" = 0 ] || exit "$RESTIC_EXIT"
+  echo "$data" >> "$STORE"
+fi
+STUB
+cat > "$work/bin/curl" <<'STUB'
+#!/bin/sh
+for a in "$@"; do printf '%s\n' "$a"; done >> "$CURL_LOG"
+exit "${CURL_EXIT:-0}"
+STUB
+# Retention runs on Sundays only, so the day of the week is chosen by the test.
+cat > "$work/bin/date" <<STUB
+#!/bin/sh
+if [ "\$*" = +%u ]; then echo "\${WEEKDAY:-1}"; else exec $(command -v date) "\$@"; fi
+STUB
+chmod +x "$work/bin/pg_dump" "$work/bin/restic" "$work/bin/curl" "$work/bin/date"
+
+checks=0
+ok() { # what command...
+  what="$1"; shift
+  if "$@"; then checks=$((checks + 1)); else echo "FAILED: $what" >&2; cat "$work/curl.log" >&2; exit 1; fi
+}
+absent() { ! grep -q "$1" "$work/curl.log"; }
+
+run() { # NAME=value...: one backup; its exit status goes in $status
+  : > "$work/curl.log"
+  : > "$work/forget.log"
+  : > "$work/store"
+  status=0
+  env PATH="$work/bin:$PATH" CURL_LOG="$work/curl.log" FORGET_LOG="$work/forget.log" STORE="$work/store" \
+    RESTIC_REPOSITORY=r RESTIC_PASSWORD=p PGPASSWORD=p PGUSER=u OTEL_EXPORTER_OTLP_ENDPOINT=http://collector \
+    "$@" sh "$here/backup.sh" > /dev/null 2>&1 || status=$?
+}
+
+run
+ok "a good run succeeds" [ "$status" = 0 ]
+ok "it stores the dump" grep -qx dump "$work/store"
+ok "it logs success" grep -q '"foliolum backup ok"' "$work/curl.log"
+ok "other days forget nothing" [ ! -s "$work/forget.log" ]
+ok "other days log no clean-up" absent "cleanup ok"
+
+run PGDUMP_EXIT=1
+ok "a failed dump fails the job" [ "$status" != 0 ]
+ok "a failed dump stores nothing" [ ! -s "$work/store" ]
+ok "it logs the failure" grep -q '"foliolum backup FAILED"' "$work/curl.log"
+ok "it does not log success" absent '"foliolum backup ok"'
+
+run RESTIC_EXIT=1
+ok "a failed store fails the job" [ "$status" != 0 ]
+
+run CURL_EXIT=7
+ok "a collector that is down does not fail the backup" [ "$status" = 0 ]
+
+run OTEL_EXPORTER_OTLP_ENDPOINT=
+ok "a run without telemetry succeeds" [ "$status" = 0 ]
+ok "it sends nothing" [ ! -s "$work/curl.log" ]
+
+# Deleted data must leave the backups within 90 days (TDP-1557). The oldest copy a rotation can hold
+# is its longest --keep window, plus the week until the next prune. A --keep rule this does not know
+# (monthly, yearly, last, within, tag) fails rather than passing unmeasured.
+oldest_days() { # the forget line: prints the bound in days, or fails
+  # shellcheck disable=SC2086 # split the logged line back into words
+  set -- $1
+  most=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --keep-daily) days="$2"; shift ;;
+      --keep-weekly) days=$(($2 * 7)); shift ;;
+      --keep-*) return 1 ;;
+      *) days=0 ;;
+    esac
+    if [ "$days" -gt "$most" ]; then most="$days"; fi
+    shift
+  done
+  [ "$most" -gt 0 ] && echo $((most + 7))
+}
+within_90() { d="$(oldest_days "$1")" && [ "$d" -le 90 ]; }
+too_long() { ! within_90 "$1"; }
+
+run WEEKDAY=7
+kept="$(cat "$work/forget.log")"
+ok "a Sunday run applies the retention" [ -n "$kept" ]
+ok "no copy outlives 90 days" within_90 "$kept"
+ok "it prunes what it forgets" grep -q -- '--prune --max-unused 0' "$work/forget.log"
+ok "a finished clean-up is logged" grep -q '"foliolum backup cleanup ok"' "$work/curl.log"
+ok "the check catches monthly copies" too_long "forget --keep-daily 14 --keep-monthly 3"
+ok "the check catches too many weekly copies" too_long "forget --keep-daily 14 --keep-weekly 13"
+
+run WEEKDAY=7 FORGET_EXIT=1
+ok "a failed clean-up fails the run" [ "$status" != 0 ]
+ok "a failed clean-up is not logged as done" absent "cleanup ok"
+
+echo "backup.sh: $checks checks passed"
