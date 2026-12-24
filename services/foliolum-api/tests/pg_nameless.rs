@@ -5,8 +5,9 @@ mod common;
 use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use common::db::{set_up, urls};
 use common::{AUD, ISS, app_on, call, keys, who};
-use foliolum_api::pg::{Pg, migrate};
+use foliolum_api::pg::Pg;
 use foliolum_api::proofread::{Ai, AiError};
 use jsonwebtoken::{Algorithm, Header, encode};
 use serde_json::{Value, json};
@@ -30,11 +31,11 @@ fn signed(mut claims: Value) -> String {
 
 #[tokio::test]
 async fn a_nameless_account_is_listed_without_its_email() {
-    let (Ok(owner), Ok(app_url)) = (std::env::var("FOLIOLUM_TEST_OWNER_URL"), std::env::var("FOLIOLUM_TEST_APP_URL")) else {
+    let Some((owner, app_url)) = urls() else {
         eprintln!("skipped: no FOLIOLUM_TEST_OWNER_URL / FOLIOLUM_TEST_APP_URL");
         return;
     };
-    migrate(&owner.parse().unwrap()).await.unwrap();
+    set_up(&owner, &app_url).await;
     let (_, app) = app_on(Pg::new(app_url.parse().unwrap()).unwrap(), None::<NoAi>);
     let other = who(&format!("o-{}", uuid::Uuid::new_v4().simple()));
     // No name claim at all, and a name claim that is the email.
