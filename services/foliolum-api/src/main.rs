@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use foliolum_api::auth::Verifier;
-use foliolum_api::pg::{Pg, config, migrate};
+use foliolum_api::pg::{Pg, config};
 use foliolum_api::proofread::Relay;
 use foliolum_api::{App, router};
 
@@ -52,11 +52,12 @@ async fn main() {
     };
 
     // The database may start after us: keep trying the migrations in the background, and answer
-    // /api/ready with 503 until it is up.
+    // /api/ready with 503 until they have succeeded, so a deploy whose migration fails is rolled back.
     let owner = config(&host, &db, &need("FOLIOLUM_OWNER_ROLE"), &need("FOLIOLUM_OWNER_PASSWORD"));
+    let migrator = store.clone();
     tokio::spawn(async move {
         loop {
-            match migrate(&owner).await {
+            match migrator.migrate(&owner).await {
                 Ok(()) => break,
                 Err(e) => {
                     tracing::warn!("migrations: {e}; retrying");

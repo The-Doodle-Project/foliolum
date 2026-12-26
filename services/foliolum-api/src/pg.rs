@@ -1,5 +1,8 @@
 //! The [`Store`] in Postgres. The service runs as the least-privilege `foliolum_app` role; the
 //! schema is made by `foliolum_owner` ([`migrate`]), which the stack's db-init/01-roles.sh creates.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use tokio_postgres::NoTls;
 use uuid::Uuid;
@@ -80,12 +83,22 @@ pub fn config(host: &str, db: &str, user: &str, password: &str) -> tokio_postgre
     c
 }
 
-pub struct Pg(Pool);
+/// The pool, and whether [`Pg::migrate`] has succeeded. Clones share both.
+#[derive(Clone)]
+pub struct Pg(Pool, Arc<AtomicBool>);
 
 impl Pg {
     pub fn new(config: tokio_postgres::Config) -> Result<Pg> {
         let manager = Manager::from_config(config, NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
-        Ok(Pg(Pool::builder(manager).max_size(8).build().map_err(err)?))
+        Ok(Pg(Pool::builder(manager).max_size(8).build().map_err(err)?, Arc::default()))
+    }
+
+    /// [`migrate`], after which the store may report ready. It stays so: a later database fault shows
+    /// in the query `ready` makes, not here.
+    pub async fn migrate(&self, owner: &tokio_postgres::Config) -> Result<()> {
+        migrate(owner).await?;
+        self.1.store(true, Ordering::Release);
+        Ok(())
     }
 
     async fn client(&self) -> Result<deadpool_postgres::Object> {
@@ -258,6 +271,9 @@ impl Store for Pg {
     }
 
     async fn ready(&self) -> bool {
+        if !self.1.load(Ordering::Acquire) {
+            return false;
+        }
         match self.client().await {
             Ok(c) => c.query_one("select 1", &[]).await.is_ok(),
             Err(_) => false,
