@@ -280,3 +280,18 @@ impl Store for Pg {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Migrated, and then the database goes away: the flag stays set, so only the query can say so.
+    #[tokio::test]
+    async fn a_migrated_store_is_not_ready_once_the_database_is_unreachable() {
+        let mut nowhere = tokio_postgres::Config::new();
+        nowhere.host("127.0.0.1").port(1).dbname("foliolum").user("foliolum_app");
+        let s = Pg::new(nowhere).unwrap();
+        s.1.store(true, Ordering::Release);
+        assert!(!s.ready().await);
+    }
+}
