@@ -7,7 +7,7 @@ private repo `doodlemania2/foliolum-site`.
 **Where it lives (TDP-661, Derek 2026-12-04):** Forgejo,
 `https://git.cluster.thedoodleproject.net/doodlemania2/foliolum` (LAN and tailnet only; `fj` instead of
 `gh`, see K3s `scripts/forgejo-client/README.md`). Issues, PRs and CI are there. GitHub
-(`github.com/doodlemania2/foliolum`) is a **public, read-only mirror** that Forgejo pushes to: Actions
+(`github.com/The-Doodle-Project/foliolum`) is a **public, read-only mirror** that Forgejo pushes to: Actions
 and issues are off there. Never push to GitHub or open anything there. The code is still public and
 open source, so everything committed here is published.
 

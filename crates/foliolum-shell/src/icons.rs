@@ -87,6 +87,11 @@ impl Pen<'_> {
 /// Paints `name` into `r` in colour `c` and says whether it is one of ours.
 pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32) -> bool {
     let mut pen = Pen { p, r, c, flip: false };
+    paint_document(&pen, name) || paint_edit(&mut pen, name)
+}
+
+/// The icons for whole documents and what goes in them.
+fn paint_document(pen: &Pen, name: &str) -> bool {
     match name {
         // A sheet with its corner turned down, and a plus.
         "fo-new" => {
@@ -155,6 +160,14 @@ pub fn paint(p: &Painter, r: Rect, name: &str, c: Color32) -> bool {
             pen.line(&[(11.0, 11.0), (16.0, 11.0)]);
             pen.line(&[(11.0, 14.0), (14.5, 14.0)]);
         }
+        _ => return false,
+    }
+    true
+}
+
+/// The icons for changing what is there.
+fn paint_edit(pen: &mut Pen, name: &str) -> bool {
+    match name {
         // Lines of text inside a box, with arrows pressing in from both sides.
         "fo-fit" => {
             pen.rect(5.0, 3.0, 15.0, 17.0);

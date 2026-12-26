@@ -91,6 +91,9 @@ async fn a_parish_shares_templates_with_the_people_it_invites() {
     let (s, got) = call(&app, "GET", &format!("/api/templates/{tid}"), Some(&b), None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(got["document"], doc);
+    // a saved it last, so b, a member, can't replace it (#98).
+    let replace = json!({"name": "Bulletin", "document": doc});
+    assert_eq!(call(&app, "POST", &format!("/api/parishes/{pid}/templates"), Some(&b), Some(replace)).await.0, StatusCode::FORBIDDEN);
     // c, outside the parish, can't see or delete it.
     assert_eq!(call(&app, "GET", &format!("/api/templates/{tid}"), Some(&c), None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(call(&app, "DELETE", &format!("/api/templates/{tid}"), Some(&c), None).await.0, StatusCode::NOT_FOUND);

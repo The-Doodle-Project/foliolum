@@ -52,8 +52,8 @@ impl Store for Down {
     async fn templates(&self, parish: Uuid) -> StoreResult<Vec<TemplateInfo>> {
         self.0.templates(parish).await
     }
-    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64) -> StoreResult<Uuid> {
-        self.0.put_template(parish, sub, name, document, now).await
+    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> StoreResult<Option<Uuid>> {
+        self.0.put_template(parish, sub, name, document, now, any).await
     }
     async fn template(&self, id: Uuid) -> StoreResult<Option<Template>> {
         self.0.template(id).await
@@ -191,7 +191,7 @@ async fn a_parish_keeps_up_to_200_templates_and_a_saved_name_can_still_be_replac
     let m = app.store.create_parish("a", "St Brigid's").await.unwrap();
     let pid = m.id.to_string();
     for i in 0..200 {
-        app.store.put_template(m.id, "a", &format!("t{i}"), b"x", 0).await.unwrap();
+        app.store.put_template(m.id, "a", &format!("t{i}"), b"x", 0, true).await.unwrap();
     }
     let (s, e) = put(&r, &pid, "a", "one too many", 1).await;
     assert_eq!(s, StatusCode::CONFLICT, "{e}");

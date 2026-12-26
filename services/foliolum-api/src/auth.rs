@@ -81,22 +81,23 @@ impl Verifier {
             return keys.0.get(kid).cloned();
         }
         keys.1 = Some(Instant::now());
-        match self.http.get(url).send().await.and_then(|r| r.error_for_status()) {
-            Ok(r) => match r.json::<Jwks>().await {
-                Ok(jwks) => {
-                    keys.0 = jwks
-                        .keys
-                        .iter()
-                        .filter(|k| k.kty == "RSA")
-                        .filter_map(|k| Some((k.kid.clone(), DecodingKey::from_rsa_components(&k.n, &k.e).ok()?)))
-                        .collect();
-                    tracing::info!("loaded {} signing keys from the JWKS", keys.0.len());
-                }
-                Err(e) => tracing::warn!("JWKS: {e}"),
-            },
-            Err(e) => tracing::warn!("JWKS: {e}"),
+        if let Some(fresh) = self.fetch(url).await {
+            keys.0 = fresh;
         }
         keys.0.get(kid).cloned()
+    }
+
+    /// The RSA signing keys the JWKS at `url` lists now, by key id, or None (logged) if it can't be read.
+    async fn fetch(&self, url: &str) -> Option<HashMap<String, DecodingKey>> {
+        self.load(url).await.inspect_err(|e| tracing::warn!("JWKS: {e}")).ok()
+    }
+
+    async fn load(&self, url: &str) -> reqwest::Result<HashMap<String, DecodingKey>> {
+        let jwks: Jwks = self.http.get(url).send().await?.error_for_status()?.json().await?;
+        let rsa = jwks.keys.into_iter().filter(|k| k.kty == "RSA");
+        let keys: HashMap<_, _> = rsa.filter_map(|k| Some((k.kid, DecodingKey::from_rsa_components(&k.n, &k.e).ok()?))).collect();
+        tracing::info!("loaded {} signing keys from the JWKS", keys.len());
+        Ok(keys)
     }
 
     /// The caller a bearer token names, or None if it isn't a valid Foliolum ID token.

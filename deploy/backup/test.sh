@@ -54,21 +54,36 @@ run() { # NAME=value...: one backup; its exit status goes in $status
     "$@" sh "$here/backup.sh" > /dev/null 2>&1 || status=$?
 }
 
+before="$(date +%s)"
 run
+after="$(date +%s)"
 ok "a good run succeeds" [ "$status" = 0 ]
 ok "it stores the dump" grep -qx dump "$work/store"
 ok "it logs success" grep -q '"foliolum backup ok"' "$work/curl.log"
 ok "other days forget nothing" [ ! -s "$work/forget.log" ]
 ok "other days log no clean-up" absent "cleanup ok"
+ok "it posts to the metrics path" grep -qx 'http://collector/v1/metrics' "$work/curl.log"
+ok "the gauge has the contract's name" grep -q '"name":"backup.last_success.timestamp","unit":"s","gauge"' "$work/curl.log"
+ok "it names the service" grep -q '"service.name","value":{"stringValue":"foliolum-backup"}' "$work/curl.log"
+ok "it says production" grep -q '"deployment.environment","value":{"stringValue":"production"}' "$work/curl.log"
+at="$(sed -n 's/.*"asInt":"\([0-9]*\)".*/\1/p' "$work/curl.log")"
+ok "the value is now, in seconds" [ "${at:-0}" -ge "$before" ]
+ok "the value is not in the future" [ "$at" -le "$after" ]
+if command -v python3 > /dev/null; then
+  ok "the payload is JSON" python3 -I -c 'import json, sys; [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]' "$work/curl.log"
+fi
 
 run PGDUMP_EXIT=1
 ok "a failed dump fails the job" [ "$status" != 0 ]
 ok "a failed dump stores nothing" [ ! -s "$work/store" ]
 ok "it logs the failure" grep -q '"foliolum backup FAILED"' "$work/curl.log"
 ok "it does not log success" absent '"foliolum backup ok"'
+ok "it reports no success time" absent last_success
 
 run RESTIC_EXIT=1
 ok "a failed store fails the job" [ "$status" != 0 ]
+ok "a failed store reports no success time" absent last_success
+ok "a failed store is logged as a failure" grep -q '"foliolum backup FAILED"' "$work/curl.log"
 
 run CURL_EXIT=7
 ok "a collector that is down does not fail the backup" [ "$status" = 0 ]
@@ -111,5 +126,6 @@ ok "the check catches too many weekly copies" too_long "forget --keep-daily 14 -
 run WEEKDAY=7 FORGET_EXIT=1
 ok "a failed clean-up fails the run" [ "$status" != 0 ]
 ok "a failed clean-up is not logged as done" absent "cleanup ok"
+ok "a failed clean-up reports no success time" absent last_success
 
 echo "backup.sh: $checks checks passed"

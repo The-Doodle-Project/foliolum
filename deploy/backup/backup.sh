@@ -21,6 +21,14 @@ notify() { # level message: a notice must never be the reason a backup fails
     -d "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"foliolum-backup\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"$now\",\"severityNumber\":$sev,\"severityText\":\"$1\",\"body\":{\"stringValue\":\"$2\"}}]}]}]}" \
     || true
 }
+measure() { # when the last good backup finished. Sent only after one, so a failed run lets the age grow
+  [ -n "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ] || return 0
+  at="$(date +%s)"
+  curl -sS --max-time 10 -o /dev/null -X POST "${OTEL_EXPORTER_OTLP_ENDPOINT}/v1/metrics" \
+    -H "Content-Type: application/json" ${OTEL_AUTH_HEADER:+-H "$OTEL_AUTH_HEADER"} \
+    -d "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"foliolum-backup\"}},{\"key\":\"deployment.environment\",\"value\":{\"stringValue\":\"${DEPLOYMENT_ENVIRONMENT:-production}\"}}]},\"scopeMetrics\":[{\"metrics\":[{\"name\":\"backup.last_success.timestamp\",\"unit\":\"s\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"${at}000000000\",\"asInt\":\"$at\"}]}}]}]}]}" \
+    || true
+}
 trap 'notify ERROR "foliolum backup FAILED"; exit 1' EXIT
 
 restic cat config >/dev/null 2>&1 || restic init
@@ -44,4 +52,5 @@ fi
 
 trap - EXIT
 notify INFO "foliolum backup ok"
+measure
 echo "backup ok $(date -u +%FT%TZ)"

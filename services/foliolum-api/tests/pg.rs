@@ -4,47 +4,11 @@
 //! itself, with the grants of db-init/01-roles.sh (not its connection limits), so no psql is needed. The admin URL must
 //! name the same database as the owner URL. The foliolum-api coverage floor assumes this test ran, so a coverage run
 //! without the three URLs measures lower and a ratchet must only be taken from CI.
+mod common;
+
+use common::db::{set_up, urls};
 use foliolum_api::pg::{Pg, migrate};
 use foliolum_api::store::{Guarded, InviteError, Role, Store};
-
-fn urls() -> Option<(String, String)> {
-    Some((std::env::var("FOLIOLUM_TEST_OWNER_URL").ok()?, std::env::var("FOLIOLUM_TEST_APP_URL").ok()?))
-}
-
-/// The roles and schema grants of db-init/01-roles.sh, made over a superuser connection. Idempotent.
-async fn make_roles(admin_url: &str, owner: &str, app: &str) {
-    let (owner, app): (tokio_postgres::Config, tokio_postgres::Config) = (owner.parse().unwrap(), app.parse().unwrap());
-    let db = owner.get_dbname().unwrap().to_string();
-    let pw = |c: &tokio_postgres::Config| String::from_utf8(c.get_password().unwrap().to_vec()).unwrap();
-    let (o, a) = (owner.get_user().unwrap(), app.get_user().unwrap());
-    let (client, conn) = tokio_postgres::connect(admin_url, tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(conn);
-    let sql = format!(
-        "do $$ begin
-           if not exists (select from pg_roles where rolname = '{o}') then create role {o} login password '{op}'; end if;
-           if not exists (select from pg_roles where rolname = '{a}') then create role {a} login password '{ap}'; end if;
-         end $$;
-         alter database {db} owner to {o};
-         revoke connect on database {db} from public;
-         grant connect on database {db} to {o}, {a};
-         revoke all on schema public from public;
-         alter schema public owner to {o};
-         grant usage on schema public to {a};",
-        op = pw(&owner),
-        ap = pw(&app)
-    );
-    client.batch_execute(&sql).await.unwrap();
-}
-
-/// The roles (when an admin URL is given) and the schema. One test at a time: the tests share a database.
-async fn set_up(owner: &str, app: &str) {
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _held = LOCK.lock().await;
-    if let Ok(admin) = std::env::var("FOLIOLUM_TEST_ADMIN_URL") {
-        make_roles(&admin, owner, app).await;
-    }
-    migrate(&owner.parse().unwrap()).await.unwrap();
-}
 
 #[tokio::test]
 async fn the_postgres_store_keeps_parishes_and_templates() {
@@ -80,8 +44,9 @@ async fn the_postgres_store_keeps_parishes_and_templates() {
     assert!(matches!(s.accept_invite(h7, &a, now).await, Err(InviteError::Gone)), "used up");
     assert_eq!(s.memberships(&b).await.unwrap()[0].name, "St Brigid's");
 
-    let id = s.put_template(p.id, &b, "Bulletin", b"one", now).await.unwrap();
-    assert_eq!(s.put_template(p.id, &a, "Bulletin", b"two!", now + 5).await.unwrap(), id, "same name replaces");
+    let id = s.put_template(p.id, &b, "Bulletin", b"one", now, true).await.unwrap().unwrap();
+    assert_eq!(s.put_template(p.id, &a, "Bulletin", b"two!", now + 5, true).await.unwrap().unwrap(), id, "same name replaces");
+    assert_eq!(s.put_template(p.id, "someone-else", "Bulletin", b"no", now + 6, false).await.unwrap(), None, "not theirs");
     let list = s.templates(p.id).await.unwrap();
     assert_eq!(list[0].saved_by_sub, a);
     assert_eq!((list.len(), list[0].saved_by.as_str(), list[0].size, list[0].updated), (1, "Ann B", 4, now + 5));
@@ -127,7 +92,7 @@ async fn migration_0002_blanks_an_email_stored_as_a_name() {
     let sub = format!("m-{}", uuid::Uuid::new_v4().simple());
     s.upsert_user(&sub, "m@example.org", "m@example.org").await.unwrap();
     let p = s.create_parish(&sub, "St Brigid's").await.unwrap();
-    s.put_template(p.id, &sub, "Bulletin", b"one", 1_900_000_000).await.unwrap();
+    s.put_template(p.id, &sub, "Bulletin", b"one", 1_900_000_000, true).await.unwrap().unwrap();
     let (client, conn) = tokio_postgres::connect(&owner, tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(conn);
     client.batch_execute(include_str!("../migrations/0002_no_email_as_name.sql")).await.unwrap();
@@ -136,4 +101,132 @@ async fn migration_0002_blanks_an_email_stored_as_a_name() {
     // An older image writes the email again after the migration: the list still never returns it.
     s.upsert_user(&sub, "m@example.org", "m@example.org").await.unwrap();
     assert_eq!(s.templates(p.id).await.unwrap()[0].saved_by, "");
+}
+
+/// A connection as the schema's owner, for what the API cannot do (such as making a second admin).
+async fn as_owner(url: &str) -> tokio_postgres::Client {
+    let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    client
+}
+
+/// A person and the parish they started.
+async fn founder(s: &Pg, who: &str) -> (String, uuid::Uuid) {
+    let sub = format!("{who}-{}", uuid::Uuid::new_v4().simple());
+    s.upsert_user(&sub, "", who).await.unwrap();
+    let p = s.create_parish(&sub, "St Brigid's").await.unwrap();
+    (sub, p.id)
+}
+
+fn new_hash() -> [u8; 32] {
+    let mut h = [0; 32];
+    h[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    h
+}
+
+/// Without the row lock both would see two admins, both would go, and nobody could run the parish.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_admins_leaving_at_once_leave_one_behind() {
+    let Some((owner, app_url)) = urls() else {
+        eprintln!("skipped: no FOLIOLUM_TEST_OWNER_URL / FOLIOLUM_TEST_APP_URL");
+        return;
+    };
+    set_up(&owner, &app_url).await;
+    let s = std::sync::Arc::new(Pg::new(app_url.parse().unwrap()).unwrap());
+    let db = as_owner(&owner).await;
+    for round in 0..10 {
+        let (a, p) = founder(&s, "a").await;
+        let b = format!("b-{}", uuid::Uuid::new_v4().simple());
+        s.upsert_user(&b, "", "Bea").await.unwrap();
+        db.execute("insert into memberships (parish_id, sub, role) values ($1, $2, 'admin')", &[&p, &b]).await.unwrap();
+        let leave = |who: String| {
+            let s = s.clone();
+            tokio::spawn(async move { s.leave(&who, p).await })
+        };
+        let (one, two) = (leave(a.clone()), leave(b.clone()));
+        let (one, two) = (one.await.unwrap(), two.await.unwrap());
+        let refused = [&one, &two].into_iter().filter(|r| matches!(r, Err(Guarded::Refused))).count();
+        assert_eq!((refused, one.is_ok() || two.is_ok()), (1, true), "round {round}: {one:?} {two:?}");
+        let left = [s.role(&a, p).await.unwrap(), s.role(&b, p).await.unwrap()];
+        assert_eq!(left.iter().flatten().collect::<Vec<_>>(), [&Role::Admin], "round {round}");
+    }
+}
+
+/// The last use of an invite lets one person in, however many arrive together.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_use_of_an_invite_lets_one_person_in() {
+    let Some((owner, app_url)) = urls() else {
+        eprintln!("skipped: no FOLIOLUM_TEST_OWNER_URL / FOLIOLUM_TEST_APP_URL");
+        return;
+    };
+    set_up(&owner, &app_url).await;
+    let s = std::sync::Arc::new(Pg::new(app_url.parse().unwrap()).unwrap());
+    let (a, p) = founder(&s, "a").await;
+    let hash = new_hash();
+    s.create_invite(p, &a, hash, 2_000, 1).await.unwrap();
+    let mut tries = Vec::new();
+    for i in 0..6 {
+        let sub = format!("g{i}-{}", uuid::Uuid::new_v4().simple());
+        s.upsert_user(&sub, "", "Guest").await.unwrap();
+        let s = s.clone();
+        tries.push(tokio::spawn(async move { (s.accept_invite(hash, &sub, 1_000).await, sub) }));
+    }
+    let (mut joined, mut members) = (0, 0);
+    for t in tries {
+        let (r, sub) = t.await.unwrap();
+        assert!(matches!(r, Ok(_) | Err(InviteError::Gone)), "{r:?}");
+        joined += usize::from(r.is_ok());
+        members += usize::from(s.role(&sub, p).await.unwrap().is_some());
+    }
+    assert_eq!((joined, members), (1, 1));
+}
+
+#[tokio::test]
+async fn an_admin_who_opens_an_invite_stays_an_admin() {
+    let Some((owner, app_url)) = urls() else {
+        eprintln!("skipped: no FOLIOLUM_TEST_OWNER_URL / FOLIOLUM_TEST_APP_URL");
+        return;
+    };
+    set_up(&owner, &app_url).await;
+    let s = Pg::new(app_url.parse().unwrap()).unwrap();
+    let (a, p) = founder(&s, "a").await;
+    let hash = new_hash();
+    s.create_invite(p, &a, hash, 2_000, 1).await.unwrap();
+    assert_eq!(s.accept_invite(hash, &a, 1_000).await.unwrap().role, Role::Admin);
+    assert_eq!(s.role(&a, p).await.unwrap(), Some(Role::Admin));
+}
+
+/// The error names the rule that was broken, never the person or the row (it goes to the log), and a
+/// parish that fails half way is not left behind.
+#[tokio::test]
+async fn a_refused_write_says_why_without_the_row_and_leaves_nothing() {
+    let Some((owner, app_url)) = urls() else {
+        eprintln!("skipped: no FOLIOLUM_TEST_OWNER_URL / FOLIOLUM_TEST_APP_URL");
+        return;
+    };
+    set_up(&owner, &app_url).await;
+    let s = Pg::new(app_url.parse().unwrap()).unwrap();
+    let (a, p) = founder(&s, "a").await;
+    let stranger = format!("stranger-{}", uuid::Uuid::new_v4().simple());
+
+    let long = "Private".repeat(30);
+    let e = s.create_parish(&a, &long).await.unwrap_err();
+    assert!(e.starts_with("23514: "), "a check violation: {e}");
+    assert!(!e.contains("Private"), "{e}");
+    assert_eq!(s.parishes_created(&a).await.unwrap(), 1);
+
+    let e = s.create_parish(&stranger, "St Brigid's").await.unwrap_err();
+    assert!(e.starts_with("23503: ") && !e.contains(&stranger), "a foreign key violation: {e}");
+    assert_eq!(s.parishes_created(&stranger).await.unwrap(), 0);
+    let e = s.put_template(p, &stranger, "Bulletin", b"x", 1, true).await.unwrap_err();
+    assert!(e.starts_with("23503: ") && !e.contains(&stranger), "{e}");
+    assert!(s.templates(p).await.unwrap().is_empty());
+
+    // The join fails for someone never recorded, and the invite keeps the use it had.
+    let hash = new_hash();
+    s.create_invite(p, &a, hash, 2_000, 1).await.unwrap();
+    let e = s.accept_invite(hash, &stranger, 1_000).await;
+    assert!(matches!(&e, Err(InviteError::Store(m)) if m.starts_with("23503: ")), "{e:?}");
+    let (b, _) = founder(&s, "b").await;
+    assert_eq!(s.accept_invite(hash, &b, 1_000).await.unwrap().role, Role::Member);
 }

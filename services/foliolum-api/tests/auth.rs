@@ -102,3 +102,87 @@ async fn the_name_is_the_name_claim_then_the_username_and_never_an_email() {
     assert_eq!(name(email_as_name).await.as_deref(), Some("asmith"));
     assert_eq!(name(json!({"preferred_username": "a@example.org"})).await.as_deref(), Some(""));
 }
+
+/// A server that answers every request with `status` and `body`, and counts them.
+async fn answering(status: u16, body: &'static str) -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let status = axum::http::StatusCode::from_u16(status).unwrap();
+    let app = Router::new().fallback(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async move { (status, body) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, hits)
+}
+
+#[tokio::test]
+async fn nobody_gets_in_while_the_keys_cannot_be_read_and_a_failure_is_not_retried_at_once() {
+    for (status, body) in [(500, r#"{"keys":[]}"#), (200, "<html>"), (200, r#"{"keys":"none"}"#)] {
+        let (url, hits) = answering(status, body).await;
+        let v = Verifier::new(ISS, AUD, &url);
+        for _ in 0..3 {
+            assert_eq!(v.verify(&token("k1", json!({}))).await, None, "{status} {body}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "{status} {body}");
+    }
+    // Port 1 is never listening.
+    assert_eq!(Verifier::new(ISS, AUD, "http://127.0.0.1:1/jwks").verify(&token("k1", json!({}))).await, None);
+}
+
+#[tokio::test]
+async fn an_unreadable_key_does_not_hide_the_good_ones() {
+    let bad = json!({"kid": "bad", "kty": "RSA", "n": "!!", "e": "!!"});
+    let (url, _) = jwks_server(json!({"keys": [bad, {"kid": "bare"}, rsa_jwk("k1")]})).await;
+    let v = Verifier::new(ISS, AUD, &url);
+    assert!(v.verify(&token("k1", json!({}))).await.is_some());
+    assert_eq!(v.verify(&token("bad", json!({}))).await, None);
+}
+
+#[tokio::test]
+async fn only_an_rs256_token_from_our_issuer_that_names_someone_is_believed() {
+    let (url, _) = jwks_server(json!({"keys": [rsa_jwk("k1")]})).await;
+    let v = Verifier::new(ISS, AUD, &url);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let claims = json!({"iss": ISS, "aud": AUD, "sub": "s1", "exp": now + 300});
+    // The classic confusion: an HMAC "signed" with the public key, which anyone can read.
+    for secret in [key().1.as_bytes(), b"".as_slice()] {
+        let mut h = Header::new(Algorithm::HS256);
+        h.kid = Some("k1".into());
+        let forged = encode(&h, &claims, &EncodingKey::from_secret(secret)).unwrap();
+        assert_eq!(v.verify(&forged).await, None);
+    }
+    let mut h = Header::new(Algorithm::RS512);
+    h.kid = Some("k1".into());
+    assert_eq!(v.verify(&encode(&h, &claims, &key().0).unwrap()).await, None, "another algorithm, though the right key");
+    let no_kid = encode(&Header::new(Algorithm::RS256), &claims, &key().0).unwrap();
+    assert_eq!(v.verify(&no_kid).await, None, "no key id");
+
+    for (why, wrong) in [
+        ("another issuer", json!({"iss": "https://evil.example/oidc"})),
+        ("nobody", json!({"sub": ""})),
+        ("not valid yet", json!({"nbf": now + 120})),
+        ("expired past the leeway", json!({"exp": now - 60})),
+    ] {
+        assert_eq!(v.verify(&token("k1", wrong)).await, None, "{why}");
+    }
+    // Clocks differ a little: 30 seconds either way is let through.
+    for ok in [json!({"exp": now - 10}), json!({"nbf": now + 10})] {
+        assert!(v.verify(&token("k1", ok.clone())).await.is_some(), "{ok}");
+    }
+    // Someone else's signature on otherwise good claims.
+    let good = token("k1", json!({}));
+    let other = token("k1", json!({"sub": "s2"}));
+    let spliced = format!("{}.{}", good.rsplit_once('.').unwrap().0, other.rsplit_once('.').unwrap().1);
+    assert_eq!(v.verify(&spliced).await, None);
+}
+
+#[tokio::test]
+async fn a_very_long_name_is_cut_to_120_characters() {
+    let (url, _) = jwks_server(json!({"keys": [rsa_jwk("k1")]})).await;
+    let v = Verifier::new(ISS, AUD, &url);
+    let who = v.verify(&token("k1", json!({"name": "é".repeat(500)}))).await.unwrap();
+    assert_eq!(who.name, "é".repeat(120));
+}

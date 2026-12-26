@@ -1,5 +1,7 @@
 //! Shared by the API tests: ID tokens signed by a key made here, and a way to call the router.
 #![allow(dead_code)]
+pub mod db;
+
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 

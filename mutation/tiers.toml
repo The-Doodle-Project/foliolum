@@ -48,6 +48,7 @@ shards = 3
 weekly = true
 mutate = [
   "services/foliolum-api/src/lib.rs",
+  "services/foliolum-api/src/measures.rs",
   "services/foliolum-api/src/store.rs",
   "services/foliolum-api/src/proofread.rs",
 ]

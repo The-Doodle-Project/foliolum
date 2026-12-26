@@ -8,7 +8,7 @@ name = "foliolum-api"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/doodlemania2/foliolum"
+repository = "https://github.com/The-Doodle-Project/foliolum"
 rust-version = "1.95"
 publish = false
 
@@ -40,8 +40,15 @@ tower-http = { version = "0.7.1", features = ["trace"] }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+# The in-memory metric exporter.
+opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
 # Test tokens are signed with a key made at test time, so no private key is in the repo.
 rsa = { version = "0.9", features = ["pem"] }
+
+# Tests make their RSA key as they start. Unoptimised, that takes seconds in every test binary (tens of
+# seconds on a CI runner), enough to push the mutation baseline past its 180 s cap.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
 
 [profile.release]
 strip = true

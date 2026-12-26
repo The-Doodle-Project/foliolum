@@ -102,21 +102,31 @@ impl Ai for Relay {
             return Err(AiError::Unavailable);
         }
         let v: Value = r.json().await.map_err(|_| AiError::Bad("not JSON".into()))?;
-        let choice = &v["choices"][0];
-        let content = choice["message"]["content"].as_str().unwrap_or_default();
-        // Some reasoning models leave content empty and put the answer beside their reasoning.
-        if content.trim().is_empty() && choice["finish_reason"].as_str() == Some("length") {
-            // It spent the whole budget thinking: there is no answer to read.
-            tracing::warn!("relay: ran out of tokens before answering");
-            return Err(AiError::Bad("ran out of tokens".into()));
-        }
-        let text = if content.trim().is_empty() { choice["message"]["reasoning_content"].as_str().unwrap_or_default() } else { content };
-        if text.trim().is_empty() {
-            tracing::warn!("relay: empty answer ({})", choice["finish_reason"].as_str().unwrap_or("?"));
-            return Err(AiError::Unavailable);
-        }
-        Ok(text.to_string())
+        answer_text(&v["choices"][0])
     }
+}
+
+/// The text of the relay's first choice.
+fn answer_text(choice: &Value) -> Result<String, AiError> {
+    let message = |field: &str| choice["message"][field].as_str().filter(|t| !t.trim().is_empty());
+    let finish = choice["finish_reason"].as_str().unwrap_or("?");
+    if let Some(content) = message("content") {
+        return Ok(content.to_string());
+    }
+    // Some reasoning models leave content empty and put the answer beside their reasoning. One cut off
+    // by the token limit spent the whole budget thinking: there is no answer to read.
+    let reasoning = message("reasoning_content").filter(|_| finish != "length");
+    reasoning.map(str::to_string).ok_or_else(|| no_answer(finish))
+}
+
+/// Why there is nothing to read in an answer that ended with `finish`.
+fn no_answer(finish: &str) -> AiError {
+    let (why, error) = match finish {
+        "length" => ("ran out of tokens before answering".to_string(), AiError::Bad("ran out of tokens".into())),
+        _ => (format!("empty answer ({finish})"), AiError::Unavailable),
+    };
+    tracing::warn!("relay: {why}");
+    error
 }
 
 #[derive(Deserialize)]
