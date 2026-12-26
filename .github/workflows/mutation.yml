@@ -84,7 +84,10 @@ jobs:
         env:
           TIER: ${{ matrix.tier }}
           SHARD: ${{ matrix.shard }}
-        run: cargo xtask mutants --tier "$TIER" --shard "$SHARD"
+        # One build folder per tier and shard: Forgejo started two of these at once despite
+        # max-parallel, and in a shared folder one job tests the binary the other just built.
+        run: |
+          CARGO_TARGET_DIR="$CARGO_TARGET_DIR-$TIER-${SHARD%/*}" cargo xtask mutants --tier "$TIER" --shard "$SHARD"
 
   # One shard of any tier, by hand: workflow_dispatch with tier and shard. Tiers 3-5 run in full this way.
   shard:
@@ -108,4 +111,7 @@ jobs:
         env:
           TIER: ${{ github.event.inputs.tier }}
           SHARD: ${{ github.event.inputs.shard }}
-        run: cargo xtask mutants --tier "$TIER" --shard "$SHARD"
+        # One build folder per tier and shard: Forgejo started two of these at once despite
+        # max-parallel, and in a shared folder one job tests the binary the other just built.
+        run: |
+          CARGO_TARGET_DIR="$CARGO_TARGET_DIR-$TIER-${SHARD%/*}" cargo xtask mutants --tier "$TIER" --shard "$SHARD"
