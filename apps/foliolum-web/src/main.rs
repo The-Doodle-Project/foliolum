@@ -90,7 +90,7 @@ const BRAND: designcraft_ui_egui::brand::Brand = designcraft_ui_egui::brand::Bra
     credit: Some("Based on DesignCraft by the ArtCraft team. Not affiliated with Microsoft."),
     // The source's public copy is GitHub (a read-only mirror of Forgejo, where issues are off), so
     // problems come in by email.
-    links: &[("Source code", "https://github.com/doodlemania2/foliolum"), ("Report a problem", "mailto:help@thedoodleproject.com")],
+    links: &[("Source code", "https://github.com/The-Doodle-Project/foliolum"), ("Report a problem", "mailto:help@thedoodleproject.com")],
     mark: QUILL,
     mark_view: 64.0,
     accent: Some(ACCENT),

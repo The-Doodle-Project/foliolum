@@ -8,7 +8,7 @@ name = "foliolum-api"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/doodlemania2/foliolum"
+repository = "https://github.com/The-Doodle-Project/foliolum"
 rust-version = "1.95"
 publish = false
 
