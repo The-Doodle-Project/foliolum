@@ -83,6 +83,7 @@ ok "it reports no success time" absent last_success
 run RESTIC_EXIT=1
 ok "a failed store fails the job" [ "$status" != 0 ]
 ok "a failed store reports no success time" absent last_success
+ok "a failed store is logged as a failure" grep -q '"foliolum backup FAILED"' "$work/curl.log"
 
 run CURL_EXIT=7
 ok "a collector that is down does not fail the backup" [ "$status" = 0 ]
@@ -125,5 +126,6 @@ ok "the check catches too many weekly copies" too_long "forget --keep-daily 14 -
 run WEEKDAY=7 FORGET_EXIT=1
 ok "a failed clean-up fails the run" [ "$status" != 0 ]
 ok "a failed clean-up is not logged as done" absent "cleanup ok"
+ok "a failed clean-up reports no success time" absent last_success
 
 echo "backup.sh: $checks checks passed"
