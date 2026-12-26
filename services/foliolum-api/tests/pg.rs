@@ -20,6 +20,8 @@ async fn the_postgres_store_keeps_parishes_and_templates() {
     let owner_config: tokio_postgres::Config = owner.parse().unwrap();
     migrate(&owner_config).await.unwrap(); // applying again is a no-op
     let s = Pg::new(app_url.parse().unwrap()).unwrap();
+    assert!(!s.ready().await, "not ready before its migrations have run");
+    s.migrate(&owner_config).await.unwrap();
     assert!(s.ready().await);
     let tag = uuid::Uuid::new_v4().simple().to_string();
     let (a, b) = (format!("a-{tag}"), format!("b-{tag}"));

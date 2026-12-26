@@ -29,7 +29,7 @@ measure() { # when the last good backup finished. Sent only after one, so a fail
     -d "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"foliolum-backup\"}},{\"key\":\"deployment.environment\",\"value\":{\"stringValue\":\"${DEPLOYMENT_ENVIRONMENT:-production}\"}}]},\"scopeMetrics\":[{\"metrics\":[{\"name\":\"backup.last_success.timestamp\",\"unit\":\"s\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"${at}000000000\",\"asInt\":\"$at\"}]}}]}]}]}" \
     || true
 }
-trap 'notify ERROR "foliolum backup FAILED"; exit 1' EXIT
+trap 'rm -f "${readback:-}"; notify ERROR "foliolum backup FAILED"; exit 1' EXIT
 
 restic cat config >/dev/null 2>&1 || restic init
 # restic runs pg_dump itself, so a dump that fails stores no snapshot and fails the job. Piped in, this
@@ -37,8 +37,14 @@ restic cat config >/dev/null 2>&1 || restic init
 restic backup --stdin-from-command --stdin-filename foliolum.dump --tag foliolum --host foliolum \
   -- pg_dump -h "$host" -U "${PGUSER:?}" -d "$db" -Fc --no-owner
 
-# Prove the snapshot is readable, not merely written.
-restic snapshots --tag foliolum --latest 1 >/dev/null
+# Prove the snapshot can be restored, not merely that it is listed: read the stored dump back and have
+# pg_restore write the whole restore out, to nowhere. Not --list, which reads only the table of contents
+# and so passes a cut-off dump. This shell has no pipefail, so a good read says so in a file.
+readback="$(mktemp)"
+{ restic dump --tag foliolum --host foliolum latest foliolum.dump && echo ok > "$readback"; } |
+  pg_restore -f /dev/null
+[ -s "$readback" ]
+rm -f "$readback"
 
 # Deleted data must be gone from the backups within 90 days (TDP-1557); test.sh holds this line to
 # that. --group-by '' keeps one rotation even if the host or file name ever changes, and

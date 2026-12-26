@@ -20,7 +20,7 @@ passes `/api/` to it). It does four things:
 | Method | Path | Who |
 |---|---|---|
 | GET | `/api/health` | anyone (liveness) |
-| GET | `/api/ready` | anyone (database reachable) |
+| GET | `/api/ready` | anyone (migrations applied and database reachable; the deploy waits for this) |
 | GET | `/api/me` | signed in: name, email, parishes, whether proofreading is on |
 | POST | `/api/parishes` `{name}` | signed in (up to 5 started each) |
 | POST | `/api/parishes/{id}/invites` | the parish's admins → `{token, expires, uses}` |

@@ -12,6 +12,15 @@ printf '#!/bin/sh\necho dump\nexit "${PGDUMP_EXIT:-0}"\n' > "$work/bin/pg_dump"
 # Like restic: --stdin stores whatever arrives; --stdin-from-command stores only if the command succeeds.
 cat > "$work/bin/restic" <<'STUB'
 #!/bin/sh
+# What `dump` hands back of the stored copy: all of it, nothing, or its first bytes.
+if [ "$1" = dump ]; then
+  echo "$*" >> "$DUMP_LOG"
+  case "${DUMP:-whole}" in
+    whole) cat "$STORE" ;;
+    truncated) head -c 2 "$STORE" ;;
+  esac
+  exit "${DUMP_EXIT:-0}"
+fi
 if [ "$1" = forget ]; then echo "$*" >> "$FORGET_LOG"; exit "${FORGET_EXIT:-0}"; fi
 if [ "$1" = backup ]; then
   case " $* " in
@@ -25,6 +34,15 @@ if [ "$1" = backup ]; then
   echo "$data" >> "$STORE"
 fi
 STUB
+# Like pg_restore on a custom-format archive: --list reads only the head of it, so it passes a cut-off
+# copy; writing the restore out reads all of it.
+cat > "$work/bin/pg_restore" <<'STUB'
+#!/bin/sh
+case " $* " in
+  *" -l "* | *" --list "*) [ -n "$(head -c 1)" ] ;;
+  *) [ "$(cat)" = dump ] ;;
+esac
+STUB
 cat > "$work/bin/curl" <<'STUB'
 #!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done >> "$CURL_LOG"
@@ -35,7 +53,7 @@ cat > "$work/bin/date" <<STUB
 #!/bin/sh
 if [ "\$*" = +%u ]; then echo "\${WEEKDAY:-1}"; else exec $(command -v date) "\$@"; fi
 STUB
-chmod +x "$work/bin/pg_dump" "$work/bin/restic" "$work/bin/curl" "$work/bin/date"
+chmod +x "$work/bin/pg_dump" "$work/bin/pg_restore" "$work/bin/restic" "$work/bin/curl" "$work/bin/date"
 
 checks=0
 ok() { # what command...
@@ -48,8 +66,9 @@ run() { # NAME=value...: one backup; its exit status goes in $status
   : > "$work/curl.log"
   : > "$work/forget.log"
   : > "$work/store"
+  : > "$work/dump.log"
   status=0
-  env PATH="$work/bin:$PATH" CURL_LOG="$work/curl.log" FORGET_LOG="$work/forget.log" STORE="$work/store" \
+  env PATH="$work/bin:$PATH" CURL_LOG="$work/curl.log" FORGET_LOG="$work/forget.log" STORE="$work/store" DUMP_LOG="$work/dump.log" \
     RESTIC_REPOSITORY=r RESTIC_PASSWORD=p PGPASSWORD=p PGUSER=u OTEL_EXPORTER_OTLP_ENDPOINT=http://collector \
     "$@" sh "$here/backup.sh" > /dev/null 2>&1 || status=$?
 }
@@ -84,6 +103,24 @@ run RESTIC_EXIT=1
 ok "a failed store fails the job" [ "$status" != 0 ]
 ok "a failed store reports no success time" absent last_success
 ok "a failed store is logged as a failure" grep -q '"foliolum backup FAILED"' "$work/curl.log"
+
+# A snapshot that is listed but cannot be restored is not a backup.
+not_proven() { # what NAME=value...
+  what="$1"; shift
+  run "$@"
+  ok "$what fails the job" [ "$status" != 0 ]
+  ok "$what is logged as a failure" grep -q '"foliolum backup FAILED"' "$work/curl.log"
+  ok "$what is not logged as success" absent '"foliolum backup ok"'
+  ok "$what reports no success time" absent last_success
+}
+not_proven "an empty stored dump" DUMP=empty
+not_proven "a cut-off stored dump" DUMP=truncated
+not_proven "a stored dump that cannot be read" DUMP=empty DUMP_EXIT=1
+not_proven "a read error after the last byte" DUMP_EXIT=1
+run WEEKDAY=7 DUMP=truncated
+ok "a dump that does not read back forgets nothing older" [ ! -s "$work/forget.log" ]
+run
+ok "it reads the stored dump back" grep -qx 'dump --tag foliolum --host foliolum latest foliolum.dump' "$work/dump.log"
 
 run CURL_EXIT=7
 ok "a collector that is down does not fail the backup" [ "$status" = 0 ]
