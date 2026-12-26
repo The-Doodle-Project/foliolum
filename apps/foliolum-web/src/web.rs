@@ -121,6 +121,9 @@ pub fn start() {
             .await;
         match result {
             Ok(()) => {
+                if let Err(e) = ask_before_leaving(&runner) {
+                    log::error!("couldn't install the unsaved-changes prompt: {e:?}");
+                }
                 if let Err(e) = install_recovery_controls(&runner, &canvas, &graphics) {
                     graphics_failed(&graphics, GRAPHICS_TITLE, GRAPHICS_MESSAGE, &format!("Couldn't install graphics recovery controls: {e:?}"));
                     if let Some(shell) = runner.app_mut::<WebShell>()
@@ -318,10 +321,35 @@ fn install_recovery_controls(
     Ok(())
 }
 
+/// The browser asks before the tab closes or reloads while a document has unsaved changes. eframe's
+/// own handler listens for "onbeforeunload", which no browser sends, and never asks.
+fn ask_before_leaving(runner: &eframe::WebRunner) -> Result<(), wasm_bindgen::JsValue> {
+    let window = web_sys::window().ok_or_else(|| wasm_bindgen::JsValue::from_str("no window"))?;
+    runner.add_event_listener(&window, "beforeunload", |event: web_sys::Event, app_runner| {
+        if crate::unsaved::any(&app_runner.app_mut::<WebShell>().app.session) {
+            ask_to_stay(&event);
+        }
+    })
+}
+
+/// Asks the browser to confirm leaving. Chromium before 119 wants `returnValue` set to some text
+/// (which it does not show); the rest go by `preventDefault`.
+fn ask_to_stay(event: &web_sys::Event) {
+    event.prevent_default();
+    if let Some(event) = event.dyn_ref::<web_sys::BeforeUnloadEvent>() {
+        event.set_return_value("unsaved changes");
+    }
+}
+
 fn prepare_document_recovery(runner: &eframe::WebRunner, session: &Session) -> Result<(), wasm_bindgen::JsValue> {
     let window = web_sys::window().ok_or_else(|| wasm_bindgen::JsValue::from_str("no window"))?;
     let documents = recovery_documents(session);
     if add_document_recovery_controls(documents)? {
+        // Destroying the runner removes its listeners, and nothing can be saved in place any more.
+        // This one keeps asking after copies are saved, because a download cannot be confirmed.
+        if crate::unsaved::any(session) {
+            add_dom_event_listener(&window, "beforeunload", |event| ask_to_stay(&event))?;
+        }
         // Controls now own the snapshots. Release AppRunner's borrow before stopping painting
         // and removing its listeners/ResizeObserver; never discard documents on setup failure.
         let runner = runner.clone();

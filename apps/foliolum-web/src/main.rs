@@ -78,6 +78,9 @@ mod proofread;
 #[cfg(target_arch = "wasm32")]
 mod account_web;
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod unsaved;
+
 /// Foliolum's name and links in DesignCraft's UI, in place of the ArtCraft mark and community, which only
 /// DesignCraft may show (fork/patches/0002-ui-embedder-brand.patch).
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
