@@ -129,6 +129,19 @@ async fn with_the_database_away_it_is_healthy_but_not_ready_and_stops_when_told(
     assert!(!out.contains("-pw"), "a password was printed: {out}");
 }
 
+/// The service on `base`, against the test database, migrating as `owner` and serving as `app`.
+fn against(owner: &str, app: &str, base: &str) -> Command {
+    let (owner, app): (tokio_postgres::Config, tokio_postgres::Config) = (owner.parse().unwrap(), app.parse().unwrap());
+    assert_eq!(app.get_ports(), [5432], "the service always uses port 5432, so the test database must be there");
+    let tokio_postgres::config::Host::Tcp(host) = &app.get_hosts()[0] else { panic!("a TCP host") };
+    let pw = |c: &tokio_postgres::Config| String::from_utf8(c.get_password().unwrap().to_vec()).unwrap();
+    let mut c = service(None);
+    c.env("FOLIOLUM_API_LISTEN", base).env("FOLIOLUM_DB_HOST", host).env("FOLIOLUM_DB", app.get_dbname().unwrap());
+    c.env("FOLIOLUM_APP_ROLE", app.get_user().unwrap()).env("FOLIOLUM_APP_PASSWORD", pw(&app));
+    c.env("FOLIOLUM_OWNER_ROLE", owner.get_user().unwrap()).env("FOLIOLUM_OWNER_PASSWORD", pw(&owner));
+    c
+}
+
 /// Against the test database: it migrates by itself, becomes ready and stops cleanly.
 #[tokio::test]
 async fn with_a_database_it_becomes_ready() {
@@ -137,15 +150,8 @@ async fn with_a_database_it_becomes_ready() {
         return;
     };
     common::db::set_up(&owner, &app).await;
-    let (owner, app): (tokio_postgres::Config, tokio_postgres::Config) = (owner.parse().unwrap(), app.parse().unwrap());
-    assert_eq!(app.get_ports(), [5432], "the service always uses port 5432, so the test database must be there");
-    let tokio_postgres::config::Host::Tcp(host) = &app.get_hosts()[0] else { panic!("a TCP host") };
-    let pw = |c: &tokio_postgres::Config| String::from_utf8(c.get_password().unwrap().to_vec()).unwrap();
     let base = format!("127.0.0.1:{}", free_port());
-    let mut c = service(None);
-    c.env("FOLIOLUM_API_LISTEN", &base).env("FOLIOLUM_DB_HOST", host).env("FOLIOLUM_DB", app.get_dbname().unwrap());
-    c.env("FOLIOLUM_APP_ROLE", app.get_user().unwrap()).env("FOLIOLUM_APP_PASSWORD", pw(&app));
-    c.env("FOLIOLUM_OWNER_ROLE", owner.get_user().unwrap()).env("FOLIOLUM_OWNER_PASSWORD", pw(&owner));
+    let mut c = against(&owner, &app, &base);
     c.env("FOLIOLUM_LLM_URL", "http://relay.invalid").env("FOLIOLUM_LLM_KEY", "k");
     let mut running = Running::start(c);
     wait_for(&format!("http://{base}/api/ready"), 200).await;
@@ -153,4 +159,27 @@ async fn with_a_database_it_becomes_ready() {
     let (code, out) = running.end();
     assert_eq!(code, Some(0), "{out}");
     assert!(!out.contains("proofreading is off"), "{out}");
+}
+
+/// The app role connects, but it may not change the schema, so every migration attempt fails while the
+/// database itself answers. A release in that state must never count as ready.
+#[tokio::test]
+async fn with_a_failing_migration_it_is_healthy_but_never_ready() {
+    let Some((owner, app)) = common::db::urls() else {
+        eprintln!("skipped: no FOLIOLUM_TEST_OWNER_URL / FOLIOLUM_TEST_APP_URL");
+        return;
+    };
+    common::db::set_up(&owner, &app).await;
+    let base = format!("127.0.0.1:{}", free_port());
+    let mut running = Running::start(against(&app, &app, &base));
+    wait_for(&format!("http://{base}/api/health"), 200).await;
+    for _ in 0..20 {
+        assert_eq!(get(&format!("http://{base}/api/ready")).await, Some(503));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(get(&format!("http://{base}/api/health")).await, Some(200));
+    running.terminate();
+    let (code, out) = running.end();
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("migrations: "), "the failure was not logged: {out}");
 }
