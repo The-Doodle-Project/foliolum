@@ -120,7 +120,7 @@ not_proven "a read error after the last byte" DUMP_EXIT=1
 run WEEKDAY=7 DUMP=truncated
 ok "a dump that does not read back forgets nothing older" [ ! -s "$work/forget.log" ]
 run
-ok "it reads the stored dump back" grep -q '^dump .*latest foliolum.dump$' "$work/dump.log"
+ok "it reads the stored dump back" grep -qx 'dump --tag foliolum --host foliolum latest foliolum.dump' "$work/dump.log"
 
 run CURL_EXIT=7
 ok "a collector that is down does not fail the backup" [ "$status" = 0 ]
