@@ -2,7 +2,8 @@
 
 They read the log lines the backup container ships over OTLP (deploy/backup/backup.sh):
 ``service.name = foliolum-backup``, an ERROR line "foliolum backup FAILED" when a run fails, and an
-INFO line "foliolum backup ok" when a run succeeds. No other service reports that name, so no
+INFO line "foliolum backup ok" when a run succeeds (on Sundays also "foliolum backup cleanup ok", once
+old copies are removed). No other service reports that name, so no
 environment filter is needed.
 
 Contract details learned in the sibling repos:
@@ -84,6 +85,23 @@ RULES = [
         "query": f"""SELECT {TS}, toInt32(if(count() = 0, 1, 0)) AS value
 {BACKUP_LOGS}
   AND body = 'foliolum backup ok'""",
+    },
+    {
+        "name": "Foliolum - Backup clean-up stalled",
+        "severity": "warning",
+        "alert_type": "LOGS_BASED_ALERT",
+        "target": 0,
+        "eval_window": "240h0m0s",
+        "frequency": "1h0m0s",
+        "intent": "no 'foliolum backup cleanup ok' in 10 days",
+        "description": (
+            "Old backups have not been removed for over ten days. The clean-up runs on Sundays, after "
+            "the backup; if it keeps failing, deleted data outlives the 90 days we allow. Runbook: "
+            f"{RUNBOOK}. Usual cause: a locked restic repository (restic unlock)."
+        ),
+        "query": f"""SELECT {TS}, toInt32(if(count() = 0, 1, 0)) AS value
+{BACKUP_LOGS}
+  AND body = 'foliolum backup cleanup ok'""",
     },
     {
         "name": "Foliolum - API server errors",

@@ -32,14 +32,22 @@ measure() { # when the last good backup finished. Sent only after one, so a fail
 trap 'notify ERROR "foliolum backup FAILED"; exit 1' EXIT
 
 restic cat config >/dev/null 2>&1 || restic init
-pg_dump -h "$host" -U "${PGUSER:?}" -d "$db" -Fc --no-owner \
-  | restic backup --stdin --stdin-filename foliolum.dump --tag foliolum --host foliolum
+# restic runs pg_dump itself, so a dump that fails stores no snapshot and fails the job. Piped in, this
+# shell would only see restic's exit status and keep a broken or empty dump as a good backup.
+restic backup --stdin-from-command --stdin-filename foliolum.dump --tag foliolum --host foliolum \
+  -- pg_dump -h "$host" -U "${PGUSER:?}" -d "$db" -Fc --no-owner
 
 # Prove the snapshot is readable, not merely written.
 restic snapshots --tag foliolum --latest 1 >/dev/null
 
+# Deleted data must be gone from the backups within 90 days (TDP-1557); test.sh holds this line to
+# that. --group-by '' keeps one rotation even if the host or file name ever changes, and
+# --max-unused 0 stops prune leaving unreferenced data behind in the bucket.
 if [ "$(date +%u)" = 7 ]; then
-  restic forget --tag foliolum --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune
+  restic forget --tag foliolum --group-by '' --keep-daily 14 --keep-weekly 4 --prune --max-unused 0
+  # The "Backup clean-up stalled" alert looks for this line (scripts/signoz/alert_rules.py).
+  notify INFO "foliolum backup cleanup ok"
+  echo "cleanup ok $(date -u +%FT%TZ)"
 fi
 
 trap - EXIT
