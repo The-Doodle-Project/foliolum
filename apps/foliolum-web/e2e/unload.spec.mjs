@@ -45,14 +45,29 @@ async function tryClose(page) {
   return outcome;
 }
 
+// What a `beforeunload` event carries back from the page. Chromium before 119 asks only when
+// `returnValue` is set; newer ones are content with `preventDefault`, so the dialog alone can't tell.
+async function answer(page) {
+  return page.evaluate(() => {
+    const event = document.createEvent("BeforeUnloadEvent");
+    event.initEvent("beforeunload", false, true);
+    window.dispatchEvent(event);
+    return { prevented: event.defaultPrevented, returnValueSet: event.returnValue !== "" };
+  });
+}
+
+const ASKS = { prevented: true, returnValueSet: true };
+
 test("a document with no changes closes without asking", async ({ page }) => {
   await openDemo(page);
+  expect(await answer(page)).toEqual({ prevented: false, returnValueSet: false });
   expect(await tryClose(page)).toBe("closed");
 });
 
 test("unsaved changes ask before the tab closes", async ({ page }) => {
   await openDemo(page);
   await edit(page);
+  expect(await answer(page)).toEqual(ASKS);
   expect(await tryClose(page)).toBe("prompted");
   expect(page.isClosed()).toBe(false);
 });
@@ -71,5 +86,6 @@ test("unsaved changes still ask after the graphics connection is lost", async ({
   await edit(page);
   await page.locator("#foliolum_canvas").dispatchEvent("webglcontextlost");
   await expect(page.getByRole("button", { name: /^Save a Copy/ })).toBeVisible();
+  expect(await answer(page)).toEqual(ASKS);
   expect(await tryClose(page)).toBe("prompted");
 });
