@@ -1,8 +1,9 @@
 //! The sign-in verifier against a JWKS served on a loopback port: key loading, the refetch throttle and
 //! which claim becomes the caller's name. These are the cases mutation tier 1 (`src/auth.rs`) needs.
-use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::routing::get;
@@ -185,4 +186,37 @@ async fn a_very_long_name_is_cut_to_120_characters() {
     let v = Verifier::new(ISS, AUD, &url);
     let who = v.verify(&token("k1", json!({"name": "é".repeat(500)}))).await.unwrap();
     assert_eq!(who.name, "é".repeat(120));
+}
+
+/// Serves whatever `jwks` holds at the time of asking.
+async fn changing(jwks: Arc<Mutex<Value>>) -> String {
+    let app = Router::new().fallback(move || {
+        let body = jwks.lock().unwrap().clone();
+        async move { axum::Json(body) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn a_withdrawn_key_stops_working_once_the_keys_are_old() {
+    let jwks = Arc::new(Mutex::new(json!({"keys": [rsa_jwk("k1")]})));
+    let v = Verifier::new(ISS, AUD, &changing(jwks.clone()).await).with_ages(Duration::ZERO, Duration::ZERO);
+    assert!(v.verify(&token("k1", json!({}))).await.is_some());
+    *jwks.lock().unwrap() = json!({"keys": [rsa_jwk("k2")]});
+    assert_eq!(v.verify(&token("k1", json!({}))).await, None);
+    assert!(v.verify(&token("k2", json!({}))).await.is_some());
+}
+
+#[tokio::test]
+async fn an_empty_or_unreadable_key_list_does_not_replace_good_keys() {
+    let jwks = Arc::new(Mutex::new(json!({"keys": [rsa_jwk("k1")]})));
+    let v = Verifier::new(ISS, AUD, &changing(jwks.clone()).await).with_ages(Duration::ZERO, Duration::ZERO);
+    assert!(v.verify(&token("k1", json!({}))).await.is_some());
+    for bad in [json!({"keys": []}), json!({"keys": [{"kid": "e1", "kty": "EC"}]}), json!({"oops": true})] {
+        *jwks.lock().unwrap() = bad.clone();
+        assert!(v.verify(&token("k1", json!({}))).await.is_some(), "{bad}");
+    }
 }

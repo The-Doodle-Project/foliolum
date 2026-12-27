@@ -49,10 +49,26 @@ pub struct Verifier {
     client_id: String,
     jwks_url: Option<String>,
     http: reqwest::Client,
-    keys: RwLock<(HashMap<String, DecodingKey>, Option<Instant>)>,
+    keys: RwLock<Keys>,
+    /// How old the loaded keys may get before they are fetched again.
+    max_age: Duration,
+    /// The least time between two fetches.
+    retry: Duration,
 }
 
-/// How often an unknown key id may send us back to the JWKS.
+/// The signing keys as last read from the JWKS.
+#[derive(Default)]
+struct Keys {
+    known: HashMap<String, DecodingKey>,
+    /// When `known` was read.
+    loaded: Option<Instant>,
+    /// When the JWKS was last asked, whatever came of it.
+    tried: Option<Instant>,
+}
+
+/// So that a key withdrawn at Claviger stops being believed within the hour.
+const MAX_AGE: Duration = Duration::from_secs(3600);
+/// How often an unknown key id, or old keys, may send us back to the JWKS.
 const REFETCH: Duration = Duration::from_secs(60);
 
 impl Verifier {
@@ -62,34 +78,69 @@ impl Verifier {
             client_id: client_id.into(),
             jwks_url: Some(jwks_url.into()),
             http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap_or_default(),
-            keys: RwLock::new((HashMap::new(), None)),
+            keys: RwLock::default(),
+            max_age: MAX_AGE,
+            retry: REFETCH,
         }
     }
 
     /// A verifier that knows only `keys` and never fetches (the tests).
     pub fn fixed(issuer: &str, client_id: &str, keys: HashMap<String, DecodingKey>) -> Verifier {
-        Verifier { issuer: issuer.into(), client_id: client_id.into(), jwks_url: None, http: reqwest::Client::new(), keys: RwLock::new((keys, None)) }
+        let keys = RwLock::new(Keys { known: keys, ..Keys::default() });
+        Verifier {
+            issuer: issuer.into(),
+            client_id: client_id.into(),
+            jwks_url: None,
+            http: reqwest::Client::new(),
+            keys,
+            max_age: MAX_AGE,
+            retry: REFETCH,
+        }
     }
 
+    /// Other ages than an hour and a minute (the tests).
+    pub fn with_ages(mut self, max_age: Duration, retry: Duration) -> Verifier {
+        (self.max_age, self.retry) = (max_age, retry);
+        self
+    }
+
+    /// The key `kid` names: from memory while the keys are young, else after asking the JWKS again.
     async fn key(&self, kid: &str) -> Option<DecodingKey> {
-        if let Some(k) = self.keys.read().await.0.get(kid) {
-            return Some(k.clone());
+        let Some(url) = self.jwks_url.as_ref() else { return self.keys.read().await.known.get(kid).cloned() };
+        if let Some(k) = self.young_key(kid).await {
+            return Some(k);
         }
-        let url = self.jwks_url.as_ref()?;
         let mut keys = self.keys.write().await;
-        if keys.1.is_some_and(|at| at.elapsed() < REFETCH) {
-            return keys.0.get(kid).cloned();
+        if keys.tried.is_none_or(|at| at.elapsed() >= self.retry) {
+            self.refetch(&mut keys, url).await;
         }
-        keys.1 = Some(Instant::now());
-        if let Some(fresh) = self.fetch(url).await {
-            keys.0 = fresh;
-        }
-        keys.0.get(kid).cloned()
+        keys.known.get(kid).cloned()
     }
 
-    /// The RSA signing keys the JWKS at `url` lists now, by key id, or None (logged) if it can't be read.
+    /// The held key `kid` names, while the keys are not due to be read again.
+    async fn young_key(&self, kid: &str) -> Option<DecodingKey> {
+        let keys = self.keys.read().await;
+        keys.loaded.filter(|at| at.elapsed() < self.max_age)?;
+        keys.known.get(kid).cloned()
+    }
+
+    /// Asks the JWKS again. The keys held stay in use unless it answers with a list that has keys in it.
+    async fn refetch(&self, keys: &mut Keys, url: &str) {
+        keys.tried = Some(Instant::now());
+        if let Some(fresh) = self.fetch(url).await {
+            (keys.known, keys.loaded) = (fresh, Some(Instant::now()));
+        }
+    }
+
+    /// The RSA signing keys the JWKS at `url` lists now, by key id, or None (logged) if it can't be read
+    /// or lists none.
     async fn fetch(&self, url: &str) -> Option<HashMap<String, DecodingKey>> {
-        self.load(url).await.inspect_err(|e| tracing::warn!("JWKS: {e}")).ok()
+        let keys = self.load(url).await.inspect_err(|e| tracing::warn!("JWKS: {e}")).ok()?;
+        if keys.is_empty() {
+            tracing::warn!("JWKS: no signing keys listed; keeping any held");
+            return None;
+        }
+        Some(keys)
     }
 
     async fn load(&self, url: &str) -> reqwest::Result<HashMap<String, DecodingKey>> {
