@@ -23,10 +23,10 @@ backup="${3:-}"
 
 setvar() {
   if grep -q "^$1=" .env 2>/dev/null; then
-    # Rewritten through a second file, so .env keeps its mode.
+    # Written beside it and renamed, so a reader never sees half a file; cp -p first keeps the mode.
+    cp -p .env .env.next
     sed "s|^$1=.*|$1=$2|" .env > .env.next
-    cat .env.next > .env
-    rm -f .env.next
+    mv -f .env.next .env
   else
     echo "$1=$2" >> .env
   fi
@@ -60,9 +60,11 @@ cp -p .env .env.previous
 previous_app="$(sed -n 's/^FOLIOLUM_APP_IMAGE=//p' .env)"
 previous_api="$(sed -n 's/^FOLIOLUM_API_IMAGE=//p' .env)"
 
-restore_env() { cat .env.previous > .env; }
+restore_env() { cp -p .env.previous .env.next && mv -f .env.next .env; }
 
 rollback() { # why
+  # To the end whatever fails on the way: a closed ssh session makes every echo below fail.
+  set +e
   # First, so nothing that fails below can leave .env on the new tags.
   restore_env
   echo "foliolum failed with $app and $api: $1" >&2 || true
@@ -95,5 +97,10 @@ if ! pull; then
 fi
 docker compose up -d || rollback "the containers did not start"
 healthy || rollback "a container is not healthy"
-./smoke.sh foliolum-app with-api || rollback "the smoke checks failed"
-echo "foliolum is healthy and serves $app with $api"
+# Judged by its exit status alone: written to the session, a closed one would fail a good smoke.
+if ! ./smoke.sh foliolum-app with-api > .smoke.log 2>&1; then
+  cat .smoke.log >&2 || true
+  rollback "the smoke checks failed"
+fi
+cat .smoke.log || true
+echo "foliolum is healthy and serves $app with $api" || true

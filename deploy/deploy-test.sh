@@ -44,15 +44,25 @@ run() { # case-name .env-contents NAME=value...: one deploy of the new tags; exi
   mkdir "$work/stack"
   cp "$here/doodlessd/deploy.sh" "$work/stack/"
   # shellcheck disable=SC2016 # the stub expands it, not this shell
-  printf '#!/bin/sh\nexit "${SMOKE_EXIT:-0}"\n' > "$work/stack/smoke.sh"
+  printf '#!/bin/sh\necho "smoke said so" || exit 1\nexit "${SMOKE_EXIT:-0}"\n' > "$work/stack/smoke.sh"
   chmod +x "$work/stack/smoke.sh"
   printf '%s\n' "$2" > "$work/stack/.env"
   shift 2
   : > "$work/docker.log"
   : > "$work/up.log"
   status=0
-  env PATH="$work/bin:$PATH" DOCKER_LOG="$work/docker.log" UP_LOG="$work/up.log" "$@" \
-    bash "$work/stack/deploy.sh" app:new api:new backup:new > "$work/out" 2>&1 || status=$?
+  if [ -n "${closed:-}" ]; then
+    # A pipe whose reader has gone, as when the ssh session that ran the deploy drops.
+    : > "$work/out"
+    exec 4> >(true)
+    sleep 1
+    env PATH="$work/bin:$PATH" DOCKER_LOG="$work/docker.log" UP_LOG="$work/up.log" "$@" \
+      bash "$work/stack/deploy.sh" app:new api:new backup:new >&4 2>&4 || status=$?
+    exec 4>&-
+  else
+    env PATH="$work/bin:$PATH" DOCKER_LOG="$work/docker.log" UP_LOG="$work/up.log" "$@" \
+      bash "$work/stack/deploy.sh" app:new api:new backup:new > "$work/out" 2>&1 || status=$?
+  fi
 }
 env_is() { [ "$(cat "$work/stack/.env")" = "$1" ]; }
 last_up_is_old() { [ "$(awk '/^--$/ { last = block; block = ""; next } { block = block $0 "\n" } END { printf "%s", last }' "$work/up.log")" = "$1" ]; }
@@ -100,5 +110,16 @@ ok "is not waited for" [ "$status" = 0 ]
 run "a first deploy that fails" 'SECRET=kept' FAIL_UP=1
 ok "fails" [ "$status" != 0 ]
 ok "leaves .env as it was" env_is 'SECRET=kept'
+
+closed=1 run "a good deploy, session gone" "$old"
+ok "keeps the new tags" env_is 'FOLIOLUM_APP_IMAGE=app:new
+FOLIOLUM_API_IMAGE=api:new
+FOLIOLUM_BACKUP_IMAGE=backup:new
+SECRET=kept'
+
+closed=1 run "a failed smoke, session gone" "$old" SMOKE_EXIT=1
+ok "fails" [ "$status" != 0 ]
+ok "leaves .env as it was" env_is "$old"
+ok "still starts the previous images again" last_up_is_old "$old"
 
 echo "deploy.sh: $checks checks passed"
