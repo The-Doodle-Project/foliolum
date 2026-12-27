@@ -22,7 +22,6 @@ complexity xtask/src/main.rs::run_gate
 complexity xtask/src/pubwork.rs::compare
 complexity xtask/src/synth.rs::quill
 complexity xtask/src/truth.rs::score
-file apps/foliolum-web/src/account.rs
 file apps/foliolum-web/src/sign.rs
 file apps/foliolum-web/src/web.rs
 file crates/foliolum-pub/src/lib.rs

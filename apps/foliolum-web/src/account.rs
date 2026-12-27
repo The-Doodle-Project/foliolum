@@ -19,6 +19,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use serde::Deserialize;
 use serde_json::Value;
 
+mod templates;
+pub use templates::{SaveDialog, start_section};
+
 pub const AUTHORIZE: &str = "https://sso.claviger.app/oidc/authorize";
 pub const TOKEN: &str = "https://sso.claviger.app/oidc/oauth/token";
 /// Claviger's user collection for Foliolum, where "Create account" posts (sign-up is open).
@@ -284,6 +287,10 @@ pub struct State {
     pub links: BTreeMap<String, String>,
     /// Each parish's templates, by parish id; `None` until loaded.
     pub templates: Option<BTreeMap<String, Vec<TemplateInfo>>>,
+    /// The templates are being fetched, so the lists may not be whole yet.
+    pub loading_templates: bool,
+    /// A template whose deletion waits for a yes: (id, name).
+    pub confirm_delete: Option<(String, String)>,
     /// A template fetched to open: (name, base64 of the .designcraft file).
     pub opened: Option<(String, String)>,
     pub wants: Vec<Want>,
@@ -479,147 +486,6 @@ fn retry_loading(ui: &mut egui::Ui, st: &mut State) {
     if ui.small_button("Try again").clicked() {
         st.message.clear();
         st.want(Want::LoadMe);
-    }
-}
-
-/// "Save as parish template": which parish and what name.
-#[derive(Default)]
-pub struct SaveDialog {
-    pub open: bool,
-    parish: String,
-    name: String,
-}
-
-impl SaveDialog {
-    pub fn open_for(&mut self, title: &str) {
-        self.open = true;
-        self.name = title.trim_end_matches(".pub").trim_end_matches(".designcraft").to_string();
-    }
-
-    /// Draws the dialog; returns (parish id, name) when the person presses Save.
-    pub fn show(&mut self, ctx: &egui::Context) -> Option<(String, String)> {
-        if !self.open {
-            return None;
-        }
-        let mut st = state();
-        let mut open = true;
-        let mut out = None;
-        egui::Window::new("Share with your parish")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .pivot(egui::Align2::CENTER_TOP)
-            .default_pos(ctx.content_rect().center_top() + egui::vec2(0.0, 140.0))
-            .show(ctx, |ui| {
-                if !st.signed_in() {
-                    ui.label("Sign in first: parish templates are shared through your parish.");
-                    if ui.button("Sign in…").clicked() {
-                        st.open = true;
-                    }
-                    return;
-                }
-                let parishes = st.parishes().to_vec();
-                if parishes.is_empty() {
-                    ui.label("Start or join a parish first.");
-                    if ui.button("Your parish…").clicked() {
-                        st.open = true;
-                    }
-                    return;
-                }
-                if !parishes.iter().any(|p| p.id == self.parish) {
-                    self.parish = parishes[0].id.clone();
-                }
-                ui.label("Everyone in the parish can open it from the start screen. Saving again under the same name replaces it.");
-                ui.add_space(4.0);
-                if parishes.len() > 1 {
-                    ui.horizontal(|ui| {
-                        ui.label("Parish");
-                        let current = parishes.iter().find(|p| p.id == self.parish).map(|p| p.name.clone()).unwrap_or_default();
-                        egui::ComboBox::from_id_salt("template_parish").selected_text(current).show_ui(ui, |ui| {
-                            for p in &parishes {
-                                ui.selectable_value(&mut self.parish, p.id.clone(), &p.name);
-                            }
-                        });
-                    });
-                }
-                field(ui, "Template name", &mut self.name, false);
-                if ui.add_enabled(!self.name.trim().is_empty() && st.busy.is_none(), egui::Button::new("Save to the parish")).clicked() {
-                    out = Some((self.parish.clone(), self.name.trim().to_string()));
-                }
-                if let Some(b) = &st.busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(b.as_str());
-                    });
-                }
-                if !st.message.is_empty() {
-                    ui.label(egui::RichText::new(st.message.as_str()).small());
-                }
-            });
-        self.open = open;
-        out
-    }
-}
-
-/// The start screen's parish section: sign in, or the parish's shared templates.
-pub fn start_section(ui: &mut egui::Ui) {
-    let mut st = state();
-    let t = designcraft_ui_egui::theme::Tokens::get(ui.ctx());
-    ui.add_space(16.0);
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Your parish's templates").size(15.0).strong().color(t.text_strong));
-        let label = if st.signed_in() { "Your parish…" } else { "Sign in…" };
-        if ui.small_button(label).clicked() {
-            st.open = true;
-        }
-    });
-    if !st.signed_in() {
-        ui.label(egui::RichText::new("Sign in to open the templates your parish shares.").small());
-        return;
-    }
-    if st.me.is_none() {
-        retry_loading(ui, &mut st);
-        return;
-    }
-    let parishes = st.parishes().to_vec();
-    if parishes.is_empty() {
-        ui.label(egui::RichText::new("Start or join a parish to share templates.").small());
-        return;
-    }
-    let Some(all) = st.templates.clone() else {
-        st.want(Want::LoadTemplates);
-        ui.spinner();
-        return;
-    };
-    let mut any = false;
-    for p in &parishes {
-        let list = all.get(&p.id).cloned().unwrap_or_default();
-        if list.is_empty() {
-            continue;
-        }
-        any = true;
-        if parishes.len() > 1 {
-            ui.label(egui::RichText::new(&p.name).strong());
-        }
-        ui.horizontal_wrapped(|ui| {
-            for t in &list {
-                let by = crate::names::saved_by_line(&t.saved_by);
-                let r = ui.button(&t.name).on_hover_text(by);
-                if r.clicked() {
-                    st.want(Want::OpenTemplate { id: t.id.clone(), name: t.name.clone() });
-                }
-                if (p.is_admin() || t.mine) && ui.small_button("Delete").on_hover_text(format!("Delete {}", t.name)).clicked() {
-                    st.want(Want::DeleteTemplate(t.id.clone()));
-                }
-            }
-        });
-    }
-    if !any {
-        ui.label(egui::RichText::new("No shared templates yet. Open a document and choose File > Share with parish.").small());
-    }
-    if ui.small_button("Refresh").clicked() {
-        st.want(Want::LoadTemplates);
     }
 }
 

@@ -320,7 +320,11 @@ pub fn run(want: Want, ctx: &egui::Context, document: Option<String>) {
         }
         Want::LoadTemplates => {
             // An empty map at once, so the start screen doesn't ask again every frame.
-            state().templates = Some(Default::default());
+            {
+                let mut st = state();
+                st.templates = Some(Default::default());
+                st.loading_templates = true;
+            }
             wasm_bindgen_futures::spawn_local(async move {
                 let parishes = state().parishes().to_vec();
                 let mut all = std::collections::BTreeMap::new();
@@ -333,7 +337,11 @@ pub fn run(want: Want, ctx: &egui::Context, document: Option<String>) {
                         Err(e) => state().message = e,
                     }
                 }
-                state().templates = Some(all);
+                {
+                    let mut st = state();
+                    st.templates = Some(all);
+                    st.loading_templates = false;
+                }
                 ctx.request_repaint();
             });
         }
