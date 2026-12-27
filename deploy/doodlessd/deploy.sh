@@ -11,6 +11,9 @@
 # script is not rolled back. The database
 # is never rolled back or recreated here: its schema only ever grows (the api's migrations).
 set -euo pipefail
+# .env holds secrets, so its copies are private too. A closed ssh session must not stop a rollback.
+umask 077
+trap '' PIPE
 cd "$(dirname "$(readlink -f "$0")")"
 
 app="${1:?usage: deploy.sh <registry/foliolum-app:sha-...> <registry/foliolum-api:sha-...>}"
@@ -60,10 +63,11 @@ previous_api="$(sed -n 's/^FOLIOLUM_API_IMAGE=//p' .env)"
 restore_env() { cat .env.previous > .env; }
 
 rollback() { # why
-  echo "foliolum failed with $app and $api: $1" >&2
+  # First, so nothing that fails below can leave .env on the new tags.
+  restore_env
+  echo "foliolum failed with $app and $api: $1" >&2 || true
   docker compose ps >&2 || true
   docker compose logs --tail=60 foliolum-app foliolum-api >&2 || true
-  restore_env
   if [ -n "$previous_app" ] && [ -n "$previous_api" ]; then
     echo "rolling back to $previous_app and $previous_api" >&2
     if ! docker compose up -d; then
