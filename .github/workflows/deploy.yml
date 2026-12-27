@@ -89,6 +89,8 @@ jobs:
         run: trunk build
 
       - name: Image context (files, gzip copies, CSP hashes)
+        env:
+          FOLIOLUM_COMMIT: ${{ env.SHA }}
         run: deploy/image/prepare.sh dist/web build/image
 
       # Forgejo 15 supports only the v3 artifact actions (v4+ fail with GHESNotSupportedError).
@@ -153,6 +155,7 @@ jobs:
       - name: Smoke the pushed image
         env:
           REF: ${{ steps.ref.outputs.ref }}
+          EXPECT_COMMIT: ${{ env.SHA }}
         run: |
           docker pull "$REF"
           deploy/smoke-image.sh "$REF"
@@ -253,8 +256,7 @@ jobs:
         run: /etc/edge-deploy/edge-ssh run foliolum-app-stack deploy.sh "$REF" "$API" "$BACKUP"
 
       # Through Cloudflare. Skipped until the APP_URL variable is set, so a deploy before DNS exists
-      # is not red. Asks for HTML the way a browser does (Accept: text/html), which is when Cloudflare
-      # would inject its analytics beacon; the page must arrive without it.
+      # is not red. The page must be the one built from this run's commit (deploy/check-live.sh).
       - name: The public address serves the new build
         env:
           APP_URL: ${{ vars.APP_URL }}
@@ -263,23 +265,7 @@ jobs:
             echo "::notice::APP_URL is not set; the public address was not checked"
             exit 0
           fi
-          ua="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
-          for _ in $(seq 1 15); do
-            headers="$(curl -sS --max-time 10 -A "$ua" -o /dev/null -D - "${APP_URL}/" || true)"
-            body="$(curl -sS --compressed --max-time 10 -A "$ua" -H 'Accept: text/html,application/xhtml+xml' "${APP_URL}/" || true)"
-            if grep -qi "^content-security-policy: default-src 'none'" <<<"$headers" &&
-               grep -qF 'Based on DesignCraft.' <<<"$body"; then
-              if grep -qF cloudflareinsights <<<"$body"; then
-                echo "::error::${APP_URL}/ carries Cloudflare's analytics beacon, which the CSP blocks (Cache-Control: no-transform missing?)"
-                exit 1
-              fi
-              echo "${APP_URL}/ serves the editor"
-              exit 0
-            fi
-            sleep 4
-          done
-          echo "::error::${APP_URL}/ did not serve the editor"
-          exit 1
+          deploy/check-live.sh "$APP_URL" "$SHA"
 
   # Any failure above pages ntfy. On the light pool, not the deploy runner, so a dead deploy runner still produces
   # a notice. Not the one-slot build runner either: Forgejo holds even a job it will skip until a runner on its
