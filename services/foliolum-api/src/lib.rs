@@ -58,7 +58,7 @@ struct Job {
 
 enum JobState {
     Running,
-    Done(Vec<proofread::Suggestion>),
+    Done(proofread::Checked),
     Failed(String),
 }
 
@@ -391,7 +391,13 @@ async fn proofread_job<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Exte
         return Ok(Json(json!({"status": "running"})));
     }
     Ok(Json(match jobs.remove(&id).map(|j| j.state) {
-        Some(JobState::Done(s)) => json!({"status": "done", "suggestions": s}),
+        Some(JobState::Done(c)) => {
+            let mut done = json!({"status": "done", "suggestions": c.suggestions});
+            if c.more {
+                done["more"] = json!(true);
+            }
+            done
+        }
         Some(JobState::Failed(e)) => json!({"status": "failed", "error": e}),
         _ => return Err(gone()),
     }))

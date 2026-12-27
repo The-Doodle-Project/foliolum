@@ -417,8 +417,10 @@ pub fn proofread(
         // One part after another; each part's offsets move to where the part starts.
         let mut found = Vec::new();
         let mut failed = None;
+        let mut more = false;
         for (i, (start, part)) in parts.iter().enumerate() {
             let r = check(part).await.and_then(|v| {
+                more |= v["more"] == true;
                 serde_json::from_value::<Vec<crate::proofread::Suggestion>>(v["suggestions"].clone())
                     .map_err(|e| format!("Foliolum's server sent something unexpected: {e}"))
             });
@@ -436,12 +438,11 @@ pub fn proofread(
         let r = match failed {
             // Nothing checked: the error alone.
             Some((0, e)) => Err(e),
-            Some((i, e)) => {
+            unchecked => {
                 let mut proof = crate::proofread::Proof::new(story, text, found);
-                proof.note = format!("Checked {i} of {total} parts; the rest wasn't checked. {e}");
+                proof.note = crate::proofread::note(unchecked.as_ref().map(|(i, e)| (*i, total, e.as_str())), more);
                 Ok(proof)
             }
-            None => Ok(crate::proofread::Proof::new(story, text, found)),
         };
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         ctx.request_repaint();

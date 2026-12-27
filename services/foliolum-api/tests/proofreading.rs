@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use common::{app_on, call, who};
-use foliolum_api::proofread::{Ai, AiError, Relay, proofread, suggestions};
+use foliolum_api::proofread::{Ai, AiError, Checked, Relay, proofread, suggestions};
 use foliolum_api::store::Memory;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -102,7 +102,7 @@ async fn blank_text_never_reaches_the_model() {
             panic!("asked about blank text")
         }
     }
-    assert_eq!(proofread(&Never, " \n\t ").await, Ok(vec![]));
+    assert_eq!(proofread(&Never, " \n\t ").await, Ok(Checked::default()));
 }
 
 #[test]
@@ -131,4 +131,16 @@ fn an_answer_is_cut_to_60_fixes_and_a_reason_to_120_characters() {
     assert_eq!(s.len(), 60);
     assert_eq!(s[59].original, "w159");
     assert!(s.iter().all(|x| x.reason.chars().count() == 120));
+}
+
+#[tokio::test]
+async fn a_list_cut_at_the_most_that_is_shown_says_there_were_more() {
+    for (count, more) in [(60, Value::Null), (61, Value::Bool(true))] {
+        let fixes: Vec<Value> = (0..count).map(|_| json!({"find": "teh", "replace": "the"})).collect();
+        let (go, r) = held(json!({ "fixes": fixes }).to_string().leak());
+        let (_, job) = start(&r, "a").await;
+        go.add_permits(1);
+        let v = finish(&r, "a", &job).await;
+        assert_eq!((&v["status"], &v["more"]), (&json!("done"), &more), "{count}");
+    }
 }

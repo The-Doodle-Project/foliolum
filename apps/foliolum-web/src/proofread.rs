@@ -140,6 +140,19 @@ impl Proof {
     }
 }
 
+/// What to say under a finished check: parts left unchecked (those checked, the parts in all, and
+/// why the next one failed), and whether there were more suggestions than are shown.
+pub fn note(unchecked: Option<(usize, usize, &str)>, more: bool) -> String {
+    let mut said = Vec::new();
+    if let Some((done, total, why)) = unchecked {
+        said.push(format!("Checked {done} of {total} parts; the rest wasn't checked. {why}"));
+    }
+    if more {
+        said.push("There were more suggestions than can be shown at once. Apply these, then proofread again.".into());
+    }
+    said.join(" ")
+}
+
 /// What the proofread dialog asks of the shell.
 pub enum Want {
     /// Send the selected text box's text.
@@ -345,6 +358,16 @@ mod tests {
         // No break at all: cut at the limit.
         let solid = "x".repeat(PART_CHARS * 2 + 5);
         assert_eq!(parts(&solid).iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![0, PART_CHARS, PART_CHARS * 2]);
+    }
+
+    #[test]
+    fn the_note_says_what_was_not_checked_and_what_was_left_out() {
+        assert_eq!(note(None, false), "");
+        assert!(note(None, true).contains("more suggestions"));
+        let failed = note(Some((1, 3, "No answer.")), false);
+        assert_eq!(failed, "Checked 1 of 3 parts; the rest wasn't checked. No answer.");
+        let both = note(Some((1, 3, "No answer.")), true);
+        assert!(both.starts_with(&failed) && both.contains("more suggestions"), "{both}");
     }
 
     #[test]
