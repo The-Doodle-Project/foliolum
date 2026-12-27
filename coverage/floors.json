@@ -2,8 +2,8 @@
   "branch_metric": "region",
   "floors": {
     "foliolum-api": {
-      "branch": 51,
-      "line": 51
+      "branch": 89,
+      "line": 94
     },
     "foliolum-cli": {
       "branch": 0,

@@ -1,15 +1,29 @@
 //! The Postgres store against a real database made by deploy/doodlessd/db-init/01-roles.sh.
-//! Skipped unless FOLIOLUM_TEST_OWNER_URL and FOLIOLUM_TEST_APP_URL are set (see README.md).
+//! Without FOLIOLUM_TEST_OWNER_URL and FOLIOLUM_TEST_APP_URL (see README.md) the database tests skip, or fail
+//! when CI is set (common/db.rs).
 //! With FOLIOLUM_TEST_ADMIN_URL (a superuser, as CI's Postgres service) the test makes the two roles
 //! itself, with the grants of db-init/01-roles.sh (not its connection limits), so no psql is needed. The admin URL must
 //! name the same database as the owner URL. The foliolum-api coverage floor assumes this test ran, so a coverage run
 //! without the three URLs measures lower and a ratchet must only be taken from CI.
 mod common;
 
-use common::db::{set_up, urls};
+use common::db::{database, set_up, urls};
 use foliolum_api::limits::TEMPLATES_PER_PARISH;
 use foliolum_api::pg::{Pg, migrate};
 use foliolum_api::store::{Guarded, InviteError, Role, Saved, Store};
+
+#[test]
+fn in_ci_a_missing_database_is_a_failure_and_not_a_skip() {
+    let url = || Some("postgres://x".to_string());
+    for (owner, app) in [(None, None), (url(), None), (None, url())] {
+        assert!(database(owner.clone(), app.clone(), Some("true"), false).is_err());
+        assert_eq!(database(owner.clone(), app.clone(), Some("true"), true), Ok(None), "a job that says it has none");
+        for ci in [None, Some(""), Some("false"), Some("0")] {
+            assert_eq!(database(owner.clone(), app.clone(), ci, false), Ok(None), "{ci:?}");
+        }
+    }
+    assert!(database(url(), url(), Some("true"), false).unwrap().is_some());
+}
 
 #[tokio::test]
 async fn the_postgres_store_keeps_parishes_and_templates() {
