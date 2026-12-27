@@ -120,11 +120,24 @@ pub fn renewal_refused(status: u16) -> bool {
     (400..500).contains(&status) && !matches!(status, 408 | 429)
 }
 
+/// Takes a new sign-in's tokens only if the ID token carries the `nonce` this sign-in sent, so an
+/// answer made for another sign-in is not used.
+pub fn check_nonce(t: Tokens, nonce: &str) -> Result<Tokens, String> {
+    if claims(&t.id_token).is_some_and(|c| c["nonce"].as_str() == Some(nonce)) {
+        return Ok(t);
+    }
+    Err("That sign-in reply wasn't for this window. Try signing in again.".into())
+}
+
+/// What a JWT says (unverified: the backend verifies).
+fn claims(jwt: &str) -> Option<Value> {
+    let payload = jwt.split('.').nth(1)?;
+    serde_json::from_slice(&crate::pkce::base64url_decode(payload)?).ok()
+}
+
 /// The `exp` of a JWT (unverified: the backend verifies; this only says when to renew).
 pub fn token_expiry(jwt: &str) -> Option<i64> {
-    let payload = jwt.split('.').nth(1)?;
-    let v: Value = serde_json::from_slice(&crate::pkce::base64url_decode(payload)?).ok()?;
-    v["exp"].as_i64()
+    claims(jwt)?["exp"].as_i64()
 }
 
 /// Whether to renew before using `t` at `now`: a minute's margin.
@@ -645,6 +658,17 @@ mod tests {
         assert!(!needs_refresh(&t, 900));
         assert!(needs_refresh(&t, 950));
         assert_eq!(token_expiry("not-a-jwt"), None);
+    }
+
+    #[test]
+    fn the_id_token_must_carry_the_nonce_that_was_sent() {
+        let with =
+            |claims: &str| Tokens { id_token: format!("h.{}.sig", crate::pkce::base64url(claims.as_bytes())), expires: 1, refresh_token: "r".into() };
+        let ours = with(r#"{"nonce":"n1"}"#);
+        assert_eq!(check_nonce(ours.clone(), "n1"), Ok(ours));
+        for other in [r#"{"nonce":"n2"}"#, r#"{"nonce":""}"#, r#"{"sub":"a"}"#, r#"{"nonce":1}"#] {
+            assert!(check_nonce(with(other), "n1").is_err(), "{other}");
+        }
     }
 
     #[test]

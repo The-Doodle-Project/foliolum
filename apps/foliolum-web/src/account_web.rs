@@ -75,6 +75,7 @@ pub struct Pending {
     id: u32,
     verifier: String,
     state: String,
+    nonce: String,
     reply: js_sys::Promise,
     channel: web_sys::BroadcastChannel,
 }
@@ -93,7 +94,7 @@ pub fn begin_sign_in(id: u32) -> Result<Pending, String> {
     });
     let url = account::authorize_url(&challenge(&verifier), &st, &nonce);
     match window.open_with_url_and_target_and_features(&url, "foliolum_auth", "popup,width=480,height=720") {
-        Ok(Some(_)) => Ok(Pending { id, verifier, state: st, reply, channel }),
+        Ok(Some(_)) => Ok(Pending { id, verifier, state: st, nonce, reply, channel }),
         _ => {
             channel.close();
             Err("The browser blocked the Claviger window. Allow pop-ups for app.foliolum.app, then try again.".into())
@@ -113,7 +114,7 @@ pub async fn finish_sign_in(p: Pending, ctx: egui::Context) {
         let code = account::read_callback(&query, &p.state)?;
         let (status, body) =
             fetch("POST", account::TOKEN, Some("application/x-www-form-urlencoded"), Some(account::code_request(&code, &p.verifier)), None).await;
-        account::read_tokens(status, &body, "")
+        account::check_nonce(account::read_tokens(status, &body, "")?, &p.nonce)
     }
     .await;
     {
