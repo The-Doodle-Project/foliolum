@@ -51,7 +51,8 @@ as service `foliolum-backup` after each good backup.
 
 `cargo test` here runs the store-independent tests and the whole HTTP API on an in-memory store,
 with ID tokens signed by a key made at test time. `tests/pg.rs` runs the same store against a real
-Postgres made by the stack's roles script, and skips without one:
+Postgres made by the stack's roles script. Without one it skips; when `CI` is set it fails instead, unless
+`FOLIOLUM_TEST_NO_DB=1` says there is no database:
 
 ```sh
 cid=$(docker create -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=foliolum \
