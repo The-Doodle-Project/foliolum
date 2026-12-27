@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD;
 use common::{app_on, call, send, who};
 use foliolum_api::limits;
 use foliolum_api::proofread::{Ai, AiError};
-use foliolum_api::store::{Guarded, InviteError, Membership, Memory, Result as StoreResult, Role, Store, Template, TemplateInfo};
+use foliolum_api::store::{Guarded, InviteError, Membership, Memory, Result as StoreResult, Role, Saved, Store, Template, TemplateInfo};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -52,7 +52,7 @@ impl Store for Down {
     async fn templates(&self, parish: Uuid) -> StoreResult<Vec<TemplateInfo>> {
         self.0.templates(parish).await
     }
-    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> StoreResult<Option<Uuid>> {
+    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> StoreResult<Saved> {
         self.0.put_template(parish, sub, name, document, now, any).await
     }
     async fn template(&self, id: Uuid) -> StoreResult<Option<Template>> {

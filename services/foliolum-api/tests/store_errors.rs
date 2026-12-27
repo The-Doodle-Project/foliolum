@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use axum::http::StatusCode;
 use common::{app_on, call, who};
 use foliolum_api::proofread::Relay;
-use foliolum_api::store::{Guarded, InviteError, Membership, Memory, Result as StoreResult, Role, Store, Template, TemplateInfo};
+use foliolum_api::store::{Guarded, InviteError, Membership, Memory, Result as StoreResult, Role, Saved, Store, Template, TemplateInfo};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -68,7 +68,7 @@ impl Store for Failing {
         self.check("templates")?;
         self.inner.templates(parish).await
     }
-    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> StoreResult<Option<Uuid>> {
+    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> StoreResult<Saved> {
         self.check("put_template")?;
         self.inner.put_template(parish, sub, name, document, now, any).await
     }
@@ -90,7 +90,7 @@ async fn a_failing_store_is_a_plain_500_on_every_route_and_loses_nothing() {
     let (app, r) = app_on(Failing::default(), None::<Relay>);
     let a = who("a");
     let parish = app.store.create_parish("a", "St Brigid's").await.unwrap().id;
-    let template = app.store.put_template(parish, "a", "Bulletin", b"one", 7, true).await.unwrap().unwrap();
+    let template = app.store.put_template(parish, "a", "Bulletin", b"one", 7, true).await.unwrap().id().unwrap();
     let (parishes, invites, accept) = ("/api/parishes".to_string(), format!("/api/parishes/{parish}/invites"), "/api/invites/accept".to_string());
     let (list, one, membership) =
         (format!("/api/parishes/{parish}/templates"), format!("/api/templates/{template}"), format!("/api/parishes/{parish}/membership"));
@@ -106,7 +106,6 @@ async fn a_failing_store_is_a_plain_500_on_every_route_and_loses_nothing() {
         ("leave", "DELETE", &membership, None),
         ("role", "GET", &list, None),
         ("templates", "GET", &list, None),
-        ("templates", "POST", &list, save.clone()),
         ("put_template", "POST", &list, save),
         ("template", "GET", &one, None),
         ("role", "GET", &one, None),

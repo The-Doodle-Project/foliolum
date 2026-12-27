@@ -6,8 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::StatusCode;
 use common::{app_on, call, who};
+use foliolum_api::limits;
 use foliolum_api::proofread::Relay;
-use foliolum_api::store::{Guarded, InviteError, Membership, Memory, Result, Role, Store, Template, TemplateInfo};
+use foliolum_api::store::{Guarded, InviteError, Membership, Memory, Result, Role, Saved, Store, Template, TemplateInfo};
+use serde_json::json;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -51,7 +53,7 @@ impl Store for Racing {
         }
         before
     }
-    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> Result<Option<Uuid>> {
+    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> Result<Saved> {
         self.inner.put_template(parish, sub, name, document, now, any).await
     }
     async fn template(&self, id: Uuid) -> Result<Option<Template>> {
@@ -77,9 +79,24 @@ async fn a_member_cannot_delete_a_version_saved_while_they_were_deleting() {
     let parish = app.store.inner.create_parish("admin", "P").await.unwrap().id;
     app.store.inner.create_invite(parish, "admin", [1; 32], i64::MAX, 1).await.unwrap();
     app.store.inner.accept_invite([1; 32], "member", 0).await.unwrap();
-    let id = app.store.inner.put_template(parish, "member", "Bulletin", b"mine", 1, true).await.unwrap().unwrap();
+    let id = app.store.inner.put_template(parish, "member", "Bulletin", b"mine", 1, true).await.unwrap().id().unwrap();
     app.store.replace_on_read.store(true, Ordering::SeqCst);
     let (status, _) = call(&r, "DELETE", &format!("/api/templates/{id}"), Some(&who("member")), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(app.store.inner.template(id).await.unwrap().unwrap().document, b"the admin's");
+}
+
+#[tokio::test]
+async fn a_save_that_lands_meanwhile_counts_toward_the_limit() {
+    let (app, r) = app_on(Racing::default(), None::<Relay>);
+    let parish = app.store.inner.create_parish("admin", "P").await.unwrap().id;
+    for i in 0..limits::TEMPLATES_PER_PARISH - 1 {
+        app.store.inner.put_template(parish, "admin", &format!("t{i}"), b"x", 1, true).await.unwrap();
+    }
+    app.store.save_on_list.store(true, Ordering::SeqCst);
+    let path = format!("/api/parishes/{parish}/templates");
+    for name in ["One", "Two"] {
+        call(&r, "POST", &path, Some(&who("admin")), Some(json!({"name": name, "document": "eA=="}))).await;
+    }
+    assert_eq!(app.store.inner.templates(parish).await.unwrap().len(), limits::TEMPLATES_PER_PARISH);
 }

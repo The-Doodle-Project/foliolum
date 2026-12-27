@@ -8,6 +8,8 @@ use std::sync::Mutex;
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::limits::TEMPLATES_PER_PARISH;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -61,6 +63,25 @@ pub struct Template {
     pub document: Vec<u8>,
 }
 
+/// What became of a save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Saved {
+    As(Uuid),
+    /// Someone else saved the template of that name, and the caller may not replace theirs.
+    NotTheirs,
+    /// The name is new and the parish already keeps [`TEMPLATES_PER_PARISH`].
+    Full,
+}
+
+impl Saved {
+    pub fn id(self) -> Option<Uuid> {
+        match self {
+            Saved::As(id) => Some(id),
+            Saved::NotTheirs | Saved::Full => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum InviteError {
     /// No such invite, or it has run out or expired.
@@ -100,16 +121,9 @@ pub trait Store: Send + Sync + 'static {
     /// Removes `sub` from the parish, unless they are its last admin ([`Guarded::Refused`]).
     fn leave(&self, sub: &str, parish: Uuid) -> impl Future<Output = std::result::Result<(), Guarded>> + Send;
     fn templates(&self, parish: Uuid) -> impl Future<Output = Result<Vec<TemplateInfo>>> + Send;
-    /// Saves a template under `name`, replacing the parish's template of that name.
-    fn put_template(
-        &self,
-        parish: Uuid,
-        sub: &str,
-        name: &str,
-        document: &[u8],
-        now: i64,
-        any: bool,
-    ) -> impl Future<Output = Result<Option<Uuid>>> + Send;
+    /// Saves a template under `name`, replacing the parish's template of that name (another person's
+    /// only when `any`). The limit and the saver are checked in the same transaction as the write.
+    fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> impl Future<Output = Result<Saved>> + Send;
     fn template(&self, id: Uuid) -> impl Future<Output = Result<Option<Template>>> + Send;
     /// Deletes the template if `sub` saved it last, or whatever its saver when `any`, checked in the
     /// same write. False if nothing was deleted.
@@ -225,15 +239,18 @@ impl Store for Memory {
             v
         }))
     }
-    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> Result<Option<Uuid>> {
+    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> Result<Saved> {
         Ok(self.with(|m| {
             let found = m.templates.iter().find(|(_, (t, _))| t.parish == parish && t.name == name);
             if !any && found.is_some_and(|(_, (t, _))| t.saved_by_sub != sub) {
-                return None;
+                return Saved::NotTheirs;
+            }
+            if found.is_none() && m.templates.values().filter(|(t, _)| t.parish == parish).count() >= TEMPLATES_PER_PARISH {
+                return Saved::Full;
             }
             let id = found.map(|(id, _)| *id).unwrap_or_else(Uuid::new_v4);
             m.templates.insert(id, (Template { parish, name: name.into(), saved_by_sub: sub.into(), document: document.to_vec() }, now));
-            Some(id)
+            Saved::As(id)
         }))
     }
     async fn template(&self, id: Uuid) -> Result<Option<Template>> {

@@ -27,7 +27,7 @@ use uuid::Uuid;
 use auth::{Caller, Verifier};
 use measures::Measures;
 use proofread::{Ai, AiError};
-use store::{Guarded, InviteError, Role, Store};
+use store::{Guarded, InviteError, Role, Saved, Store};
 
 /// Limits, kept small: this serves parish offices, not a public API.
 pub mod limits {
@@ -285,21 +285,18 @@ async fn put_template<S: Store, A: Ai>(
     if doc.is_empty() || doc.len() > limits::TEMPLATE_BYTES {
         return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, format!("A template can be up to {} MB.", limits::TEMPLATE_BYTES >> 20)));
     }
-    let existing = app.store.templates(id).await.map_err(internal)?;
-    let same = existing.iter().find(|t| t.name == n);
-    if same.is_none() && existing.len() >= limits::TEMPLATES_PER_PARISH {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            format!("A parish can keep up to {} templates. Delete one first.", limits::TEMPLATES_PER_PARISH),
-        ));
-    }
     // The delete rule, for replacing too (#98): otherwise a member overwrites a template and then may delete it.
-    // The store checks it in the write itself, so two members saving at once can't get past it.
-    let saved = app.store.put_template(id, &c.sub, &n, &doc, now(), role != Role::Member).await.map_err(internal)?;
-    let tid = saved.ok_or_else(|| {
-        ApiError::new(StatusCode::FORBIDDEN, "Someone else saved a template with that name. Pick another name, or ask a parish admin.")
-    })?;
-    Ok(Json(json!({"id": tid, "name": n})))
+    // The store checks it, and the limit, in the write itself, so two saves at once can't get past either.
+    let refused = |status, why: String| Err(ApiError::new(status, why));
+    match app.store.put_template(id, &c.sub, &n, &doc, now(), role != Role::Member).await.map_err(internal)? {
+        Saved::As(tid) => Ok(Json(json!({"id": tid, "name": n}))),
+        Saved::NotTheirs => {
+            refused(StatusCode::FORBIDDEN, "Someone else saved a template with that name. Pick another name, or ask a parish admin.".into())
+        }
+        Saved::Full => {
+            refused(StatusCode::CONFLICT, format!("A parish can keep up to {} templates. Delete one first.", limits::TEMPLATES_PER_PARISH))
+        }
+    }
 }
 
 async fn get_template<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>, Path(id): Path<Uuid>) -> Res<Json<Value>> {

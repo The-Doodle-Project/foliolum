@@ -7,7 +7,8 @@ use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use tokio_postgres::NoTls;
 use uuid::Uuid;
 
-use crate::store::{Guarded, InviteError, Membership, Result, Role, Store, Template, TemplateInfo};
+use crate::limits::TEMPLATES_PER_PARISH;
+use crate::store::{Guarded, InviteError, Membership, Result, Role, Saved, Store, Template, TemplateInfo};
 
 const MIGRATIONS: &[(&str, &str)] =
     &[("0001_init", include_str!("../migrations/0001_init.sql")), ("0002_no_email_as_name", include_str!("../migrations/0002_no_email_as_name.sql"))];
@@ -243,10 +244,21 @@ impl Store for Pg {
             .collect())
     }
 
-    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> Result<Option<Uuid>> {
-        let row = self
-            .client()
-            .await?
+    async fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> Result<Saved> {
+        let detail = |e: tokio_postgres::Error| e.detail();
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(detail)?;
+        // One save at a time in a parish, so two cannot both take the last place. An advisory lock,
+        // because the service's role may not lock the parish's row.
+        tx.execute("select pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))", &[&parish]).await.map_err(detail)?;
+        let kept = tx
+            .query_one("select count(*), coalesce(bool_or(name = $2), false) from templates where parish_id = $1", &[&parish, &name])
+            .await
+            .map_err(detail)?;
+        if !kept.get::<_, bool>(1) && kept.get::<_, i64>(0) >= TEMPLATES_PER_PARISH as i64 {
+            return Ok(Saved::Full);
+        }
+        let row = tx
             .query_opt(
                 "insert into templates (id, parish_id, name, saved_by, updated_at, document) values ($1, $2, $3, $4, to_timestamp($5::bigint), $6)
                  on conflict (parish_id, name) do update set saved_by = excluded.saved_by, updated_at = excluded.updated_at, document = excluded.document
@@ -255,8 +267,9 @@ impl Store for Pg {
                 &[&Uuid::new_v4(), &parish, &name, &sub, &now, &document, &any],
             )
             .await
-            .map_err(err)?;
-        Ok(row.map(|r| r.get(0)))
+            .map_err(detail)?;
+        tx.commit().await.map_err(detail)?;
+        Ok(row.map_or(Saved::NotTheirs, |r| Saved::As(r.get(0))))
     }
 
     async fn template(&self, id: Uuid) -> Result<Option<Template>> {
