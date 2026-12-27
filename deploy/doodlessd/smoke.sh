@@ -46,6 +46,9 @@ expect_header "'wasm-unsafe-eval'" /
 # Send for signature talks to TDPdf Sign, sign-in to Claviger, and nothing else.
 expect_header "connect-src 'self' https://sign.tdpdf.com https://sso.claviger.app;" /
 expect_header '^x-content-type-options: nosniff' /
+# A newly built image names its commit (smoke-image.sh, in CI). Not asked of a rollout, so that an
+# older image can still be put back.
+if [ -n "${EXPECT_COMMIT:-}" ]; then expect_header "^x-foliolum-commit: ${EXPECT_COMMIT}\$" /; fi
 grep -qF 'Based on DesignCraft.' <<<"$page" || fail "/: no DesignCraft credit"
 # The loading screen's two woff2 faces are loaded by the page's CSS, which needs font-src.
 expect_header "font-src 'self';" /
