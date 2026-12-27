@@ -104,6 +104,7 @@ pub fn read_tokens(status: u16, body: &str, old_refresh: &str) -> Result<Tokens,
         return Err(match v["error"].as_str() {
             Some("invalid_grant") => "Your sign-in has run out. Sign in again.".into(),
             _ if status == 0 => "Couldn't reach Claviger. Check the internet connection.".into(),
+            _ if status >= 500 || status == 429 => "Claviger isn't answering right now. Try again in a minute.".into(),
             _ => format!("Claviger didn't sign you in ({status})."),
         });
     }
@@ -111,6 +112,12 @@ pub fn read_tokens(status: u16, body: &str, old_refresh: &str) -> Result<Tokens,
     let expires = token_expiry(&id_token).ok_or("Claviger's ID token has no expiry.")?;
     let refresh_token = v["refresh_token"].as_str().filter(|t| !t.is_empty()).unwrap_or(old_refresh).to_string();
     Ok(Tokens { id_token, expires, refresh_token })
+}
+
+/// Whether a failed renewal ends the sign-in: only when Claviger refused it. A server fault, a lost
+/// connection, a timeout or "too many requests" says nothing about the sign-in, so it is kept.
+pub fn renewal_refused(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 408 | 429)
 }
 
 /// The `exp` of a JWT (unverified: the backend verifies; this only says when to renew).
@@ -227,6 +234,8 @@ pub enum Want {
         password: String,
     },
     SignOut,
+    /// Ask again who this is, after it could not be loaded.
+    LoadMe,
     CreateParish(String),
     Invite(String),
     Leave(String),
@@ -403,6 +412,10 @@ impl Dialog {
             st.want(Want::SignOut);
         }
         ui.separator();
+        if st.me.is_none() {
+            retry_loading(ui, st);
+            return;
+        }
         let parishes = st.parishes().to_vec();
         if parishes.is_empty() {
             ui.label("You're not in a parish yet. Start one for your parish office, or ask its admin for an invite link.");
@@ -444,6 +457,15 @@ impl Dialog {
                 st.want(Want::CreateParish(std::mem::take(&mut self.parish).trim().to_string()));
             }
         });
+    }
+}
+
+/// Signed in, but who this is hasn't arrived (yet, or because the server couldn't be reached).
+fn retry_loading(ui: &mut egui::Ui, st: &mut State) {
+    ui.label(egui::RichText::new("Your parish isn't loaded yet.").small());
+    if ui.small_button("Try again").clicked() {
+        st.message.clear();
+        st.want(Want::LoadMe);
     }
 }
 
@@ -543,6 +565,10 @@ pub fn start_section(ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Sign in to open the templates your parish shares.").small());
         return;
     }
+    if st.me.is_none() {
+        retry_loading(ui, &mut st);
+        return;
+    }
     let parishes = st.parishes().to_vec();
     if parishes.is_empty() {
         ui.label(egui::RichText::new("Start or join a parish to share templates.").small());
@@ -619,6 +645,17 @@ mod tests {
         assert!(!needs_refresh(&t, 900));
         assert!(needs_refresh(&t, 950));
         assert_eq!(token_expiry("not-a-jwt"), None);
+    }
+
+    #[test]
+    fn only_a_refusal_ends_the_sign_in() {
+        for refused in [400, 401, 403] {
+            assert!(renewal_refused(refused), "{refused}");
+        }
+        for passing in [0, 200, 302, 408, 429, 500, 502, 503, 504] {
+            assert!(!renewal_refused(passing), "{passing}");
+        }
+        assert!(read_tokens(503, "", "r").unwrap_err().contains("Try again"));
     }
 
     #[test]

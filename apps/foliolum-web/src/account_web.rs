@@ -131,7 +131,8 @@ pub async fn finish_sign_in(p: Pending, ctx: egui::Context) {
     load_me(&ctx).await;
 }
 
-/// Renews the sign-in when its ID token is about to run out. On failure the person is signed out.
+/// Renews the sign-in when its ID token is about to run out. The person is signed out only when
+/// Claviger refuses the renewal; after any other failure the next call tries again.
 async fn fresh_token() -> Result<String, String> {
     let t = state().tokens.clone().ok_or("Sign in first.")?;
     if !account::needs_refresh(&t, now()) {
@@ -147,8 +148,8 @@ async fn fresh_token() -> Result<String, String> {
             Ok(id)
         }
         Err(e) => {
-            if status != 0 {
-                // Claviger refused the renewal: the sign-in is over.
+            if account::renewal_refused(status) {
+                // The sign-in is over.
                 remember(None);
                 let mut st = state();
                 st.tokens = None;
@@ -259,6 +260,7 @@ pub fn run(want: Want, ctx: &egui::Context, document: Option<String>) {
             *st = State { open, ..State::default() };
             st.message = "Signed out.".into();
         }
+        Want::LoadMe => wasm_bindgen_futures::spawn_local(async move { load_me(&ctx).await }),
         Want::SignUp { email, password } => {
             busy("Making your account…");
             wasm_bindgen_futures::spawn_local(async move {
