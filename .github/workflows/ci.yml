@@ -446,6 +446,8 @@ jobs:
         run: sh deploy/backup/test.sh
       - name: Public address check (stand-in curl)
         run: bash deploy/check-live-test.sh
+      - name: Unattended workflows page on failure
+        run: bash scripts/check-failure-notice.sh
       - name: hadolint (checksum pinned)
         run: |
           set -euo pipefail
