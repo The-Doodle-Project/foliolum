@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 use axum::Router;
 use axum::routing::get;
@@ -219,4 +220,51 @@ async fn an_empty_or_unreadable_key_list_does_not_replace_good_keys() {
         *jwks.lock().unwrap() = bad.clone();
         assert!(v.verify(&token("k1", json!({}))).await.is_some(), "{bad}");
     }
+}
+
+/// Answers its first request at once with `k1`; later ones wait for a permit, then list `k1` and `k2`.
+async fn stalling(gate: Arc<Semaphore>) -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = Router::new().fallback(move || {
+        let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+        let gate = gate.clone();
+        async move {
+            if first {
+                return axum::Json(json!({"keys": [rsa_jwk("k1")]}));
+            }
+            gate.acquire().await.unwrap().forget();
+            axum::Json(json!({"keys": [rsa_jwk("k1"), rsa_jwk("k2")]}))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, hits)
+}
+
+#[tokio::test]
+async fn a_stuck_fetch_holds_up_only_those_who_need_its_answer() {
+    let gate = Arc::new(Semaphore::new(0));
+    let (url, hits) = stalling(gate.clone()).await;
+    let v = Arc::new(Verifier::new(ISS, AUD, &url).with_ages(Duration::ZERO, Duration::ZERO));
+    assert!(v.verify(&token("k1", json!({}))).await.is_some());
+    let ask = |kid: &str| {
+        let (v, t) = (v.clone(), token(kid, json!({})));
+        tokio::spawn(async move { v.verify(&t).await })
+    };
+    let refetching = ask("k1");
+    while hits.load(Ordering::SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The key is held, if old: no waiting.
+    let held = tokio::time::timeout(Duration::from_secs(2), ask("k1")).await;
+    assert!(held.expect("a held key waited for the fetch").unwrap().is_some());
+    // A key id not yet held waits for the answer instead of being turned away.
+    let unknown = ask("k2");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!unknown.is_finished());
+    gate.add_permits(10);
+    assert!(unknown.await.unwrap().is_some());
+    assert!(refetching.await.unwrap().is_some());
 }

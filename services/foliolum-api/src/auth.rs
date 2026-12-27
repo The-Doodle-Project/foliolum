@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caller {
@@ -49,7 +49,10 @@ pub struct Verifier {
     client_id: String,
     jwks_url: Option<String>,
     http: reqwest::Client,
+    /// Never held while the JWKS is being asked, so reading a held key does not wait for the network.
     keys: RwLock<Keys>,
+    /// Held by the one request that is asking the JWKS; holds when it was last asked, whatever came of it.
+    fetching: Mutex<Option<Instant>>,
     /// How old the loaded keys may get before they are fetched again.
     max_age: Duration,
     /// The least time between two fetches.
@@ -62,8 +65,6 @@ struct Keys {
     known: HashMap<String, DecodingKey>,
     /// When `known` was read.
     loaded: Option<Instant>,
-    /// When the JWKS was last asked, whatever came of it.
-    tried: Option<Instant>,
 }
 
 /// So that a key withdrawn at Claviger stops being believed within the hour.
@@ -79,6 +80,7 @@ impl Verifier {
             jwks_url: Some(jwks_url.into()),
             http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap_or_default(),
             keys: RwLock::default(),
+            fetching: Mutex::default(),
             max_age: MAX_AGE,
             retry: REFETCH,
         }
@@ -93,6 +95,7 @@ impl Verifier {
             jwks_url: None,
             http: reqwest::Client::new(),
             keys,
+            fetching: Mutex::default(),
             max_age: MAX_AGE,
             retry: REFETCH,
         }
@@ -105,16 +108,28 @@ impl Verifier {
     }
 
     /// The key `kid` names: from memory while the keys are young, else after asking the JWKS again.
+    /// While one request is asking, the others use an old key they hold, and wait only for one they don't.
     async fn key(&self, kid: &str) -> Option<DecodingKey> {
-        let Some(url) = self.jwks_url.as_ref() else { return self.keys.read().await.known.get(kid).cloned() };
+        let Some(url) = self.jwks_url.as_ref() else { return self.held_key(kid).await };
         if let Some(k) = self.young_key(kid).await {
             return Some(k);
         }
-        let mut keys = self.keys.write().await;
-        if keys.tried.is_none_or(|at| at.elapsed() >= self.retry) {
-            self.refetch(&mut keys, url).await;
+        let held = self.held_key(kid).await;
+        let mut tried = match (self.fetching.try_lock(), held) {
+            (Ok(turn), _) => turn,
+            (Err(_), Some(k)) => return Some(k),
+            (Err(_), None) => self.fetching.lock().await,
+        };
+        if tried.is_none_or(|at| at.elapsed() >= self.retry) {
+            *tried = Some(Instant::now());
+            self.refetch(url).await;
         }
-        keys.known.get(kid).cloned()
+        self.held_key(kid).await
+    }
+
+    /// The held key `kid` names, however old.
+    async fn held_key(&self, kid: &str) -> Option<DecodingKey> {
+        self.keys.read().await.known.get(kid).cloned()
     }
 
     /// The held key `kid` names, while the keys are not due to be read again.
@@ -125,10 +140,9 @@ impl Verifier {
     }
 
     /// Asks the JWKS again. The keys held stay in use unless it answers with a list that has keys in it.
-    async fn refetch(&self, keys: &mut Keys, url: &str) {
-        keys.tried = Some(Instant::now());
+    async fn refetch(&self, url: &str) {
         if let Some(fresh) = self.fetch(url).await {
-            (keys.known, keys.loaded) = (fresh, Some(Instant::now()));
+            *self.keys.write().await = Keys { known: fresh, loaded: Some(Instant::now()) };
         }
     }
 
