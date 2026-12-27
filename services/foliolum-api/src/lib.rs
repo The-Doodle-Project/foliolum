@@ -314,15 +314,13 @@ async fn get_template<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Exten
 async fn delete_template<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>, Path(id): Path<Uuid>) -> Res<StatusCode> {
     let not_found = || ApiError::new(StatusCode::NOT_FOUND, "That template isn't there any more.");
     let t = app.store.template(id).await.map_err(internal)?.ok_or_else(not_found)?;
-    match app.store.role(&c.sub, t.parish).await.map_err(internal)? {
-        None => return Err(not_found()),
-        Some(Role::Member) if t.saved_by_sub != c.sub => {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, "Only whoever saved it last, or a parish admin, can delete it."));
-        }
-        _ => {}
+    let role = app.store.role(&c.sub, t.parish).await.map_err(internal)?.ok_or_else(not_found)?;
+    if app.store.delete_template(id, &c.sub, role != Role::Member).await.map_err(internal)? {
+        return Ok(StatusCode::NO_CONTENT);
     }
-    app.store.delete_template(id).await.map_err(internal)?;
-    Ok(StatusCode::NO_CONTENT)
+    // Nothing was deleted: it has gone already, or it isn't theirs to delete.
+    app.store.template(id).await.map_err(internal)?.ok_or_else(not_found)?;
+    Err(ApiError::new(StatusCode::FORBIDDEN, "Only whoever saved it last, or a parish admin, can delete it."))
 }
 
 #[derive(Deserialize)]

@@ -37,7 +37,7 @@ async fn a_database_that_is_down_is_an_error_from_every_call() {
         ("templates", s.templates(id).await.err()),
         ("put_template", s.put_template(id, "a", "Bulletin", b"x", 1, true).await.err()),
         ("template", s.template(id).await.err()),
-        ("delete_template", s.delete_template(id).await.err()),
+        ("delete_template", s.delete_template(id, "a", true).await.err()),
         ("migrate", migrate(&nowhere()).await.err()),
         // Refused or Gone here would tell someone their invite is dead when the database is only down.
         ("create_invite", as_store(s.create_invite(id, "a", [1; 32], 1, 1).await)),

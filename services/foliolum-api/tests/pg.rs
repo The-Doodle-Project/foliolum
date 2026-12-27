@@ -54,8 +54,10 @@ async fn the_postgres_store_keeps_parishes_and_templates() {
     assert_eq!((list.len(), list[0].saved_by.as_str(), list[0].size, list[0].updated), (1, "Ann B", 4, now + 5));
     let t = s.template(id).await.unwrap().unwrap();
     assert_eq!((t.parish, t.document.as_slice(), t.saved_by_sub.as_str()), (p.id, b"two!".as_slice(), a.as_str()));
-    s.delete_template(id).await.unwrap();
+    assert!(!s.delete_template(id, &b, false).await.unwrap(), "not the last to save it");
+    assert!(s.delete_template(id, &a, false).await.unwrap());
     assert!(s.template(id).await.unwrap().is_none());
+    assert!(!s.delete_template(id, &a, true).await.unwrap(), "already gone");
     s.leave(&b, p.id).await.unwrap();
     assert!(s.memberships(&b).await.unwrap().is_empty());
 

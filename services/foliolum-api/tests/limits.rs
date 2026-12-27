@@ -58,8 +58,8 @@ impl Store for Down {
     async fn template(&self, id: Uuid) -> StoreResult<Option<Template>> {
         self.0.template(id).await
     }
-    async fn delete_template(&self, id: Uuid) -> StoreResult<()> {
-        self.0.delete_template(id).await
+    async fn delete_template(&self, id: Uuid, sub: &str, any: bool) -> StoreResult<bool> {
+        self.0.delete_template(id, sub, any).await
     }
     async fn ready(&self) -> bool {
         false

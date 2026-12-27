@@ -75,8 +75,10 @@ async fn deleting_a_template_removes_it() {
     let p = s.create_parish("a", "P").await.unwrap().id;
     let id = s.put_template(p, "a", "Bulletin", b"1", 10, true).await.unwrap().unwrap();
     let keep = s.put_template(p, "a", "Flyer", b"1", 10, true).await.unwrap().unwrap();
-    s.delete_template(id).await.unwrap();
+    assert!(!s.delete_template(id, "someone-else", false).await.unwrap());
+    assert!(s.delete_template(id, "a", false).await.unwrap());
     assert!(s.template(id).await.unwrap().is_none());
+    assert!(!s.delete_template(id, "a", true).await.unwrap());
     assert!(s.template(keep).await.unwrap().is_some());
     assert_eq!(s.templates(p).await.unwrap().len(), 1);
     assert!(s.ready().await);

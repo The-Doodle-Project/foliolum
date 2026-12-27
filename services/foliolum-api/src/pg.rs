@@ -265,9 +265,10 @@ impl Store for Pg {
         Ok(row.map(|r| Template { parish: r.get(0), name: r.get(1), saved_by_sub: r.get(2), document: r.get(3) }))
     }
 
-    async fn delete_template(&self, id: Uuid) -> Result<()> {
-        self.client().await?.execute("delete from templates where id = $1", &[&id]).await.map_err(err)?;
-        Ok(())
+    async fn delete_template(&self, id: Uuid, sub: &str, any: bool) -> Result<bool> {
+        let sql = "delete from templates where id = $1 and ($3 or saved_by = $2)";
+        let gone = self.client().await?.execute(sql, &[&id, &sub, &any]).await.map_err(err)?;
+        Ok(gone > 0)
     }
 
     async fn ready(&self) -> bool {

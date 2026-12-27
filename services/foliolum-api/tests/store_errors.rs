@@ -76,9 +76,9 @@ impl Store for Failing {
         self.check("template")?;
         self.inner.template(id).await
     }
-    async fn delete_template(&self, id: Uuid) -> StoreResult<()> {
+    async fn delete_template(&self, id: Uuid, sub: &str, any: bool) -> StoreResult<bool> {
         self.check("delete_template")?;
-        self.inner.delete_template(id).await
+        self.inner.delete_template(id, sub, any).await
     }
     async fn ready(&self) -> bool {
         true

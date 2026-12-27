@@ -111,7 +111,9 @@ pub trait Store: Send + Sync + 'static {
         any: bool,
     ) -> impl Future<Output = Result<Option<Uuid>>> + Send;
     fn template(&self, id: Uuid) -> impl Future<Output = Result<Option<Template>>> + Send;
-    fn delete_template(&self, id: Uuid) -> impl Future<Output = Result<()>> + Send;
+    /// Deletes the template if `sub` saved it last, or whatever its saver when `any`, checked in the
+    /// same write. False if nothing was deleted.
+    fn delete_template(&self, id: Uuid, sub: &str, any: bool) -> impl Future<Output = Result<bool>> + Send;
     fn ready(&self) -> impl Future<Output = bool> + Send;
 }
 
@@ -237,9 +239,11 @@ impl Store for Memory {
     async fn template(&self, id: Uuid) -> Result<Option<Template>> {
         Ok(self.with(|m| m.templates.get(&id).map(|(t, _)| t.clone())))
     }
-    async fn delete_template(&self, id: Uuid) -> Result<()> {
-        self.with(|m| m.templates.remove(&id));
-        Ok(())
+    async fn delete_template(&self, id: Uuid, sub: &str, any: bool) -> Result<bool> {
+        Ok(self.with(|m| {
+            let theirs = m.templates.get(&id).is_some_and(|(t, _)| any || t.saved_by_sub == sub);
+            theirs && m.templates.remove(&id).is_some()
+        }))
     }
     async fn ready(&self) -> bool {
         true
