@@ -15,8 +15,8 @@ only if CI passes. By hand: `fj run dispatch foliolum deploy.yml main`. It never
   No other origin.
 - **doodlessd/**: the stack in `/home/derek/foliolum-app-stack`, on `127.0.0.1:18117`, reached only
   through the public-fleet Cloudflare tunnel. `deploy.sh` pins the image in `.env`
-  (`FOLIOLUM_APP_IMAGE=`), waits for the health check, runs `smoke.sh`, and goes back to the previous
-  image if either fails. fleet-mirror copies the compose file and that line to doodlessd2.
+  (`FOLIOLUM_APP_IMAGE=`), waits for the health checks, runs `smoke.sh`, and puts the previous `.env`
+  and images back if a pull, the start, a health check or the smoke fails. fleet-mirror copies the compose file and that line to doodlessd2.
 - **smoke.sh** checks a running container: health, headers, the wasm's type, caching and gzip, and that
   the CSP holds the hash of the loader the page actually carries. It needs only docker on the host.
 
