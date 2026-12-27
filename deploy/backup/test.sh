@@ -12,6 +12,9 @@ printf '#!/bin/sh\necho dump\nexit "${PGDUMP_EXIT:-0}"\n' > "$work/bin/pg_dump"
 # Like restic: --stdin stores whatever arrives; --stdin-from-command stores only if the command succeeds.
 cat > "$work/bin/restic" <<'STUB'
 #!/bin/sh
+# `cat config` answers whether the repository can be read; `init` creates one.
+if [ "$1" = cat ]; then exit "${CAT_EXIT:-0}"; fi
+if [ "$1" = init ]; then echo init >> "$INIT_LOG"; exit 0; fi
 # What `dump` hands back of the stored copy: all of it, nothing, or its first bytes.
 if [ "$1" = dump ]; then
   echo "$*" >> "$DUMP_LOG"
@@ -67,8 +70,9 @@ run() { # NAME=value...: one backup; its exit status goes in $status
   : > "$work/forget.log"
   : > "$work/store"
   : > "$work/dump.log"
+  : > "$work/init.log"
   status=0
-  env PATH="$work/bin:$PATH" CURL_LOG="$work/curl.log" FORGET_LOG="$work/forget.log" STORE="$work/store" DUMP_LOG="$work/dump.log" \
+  env PATH="$work/bin:$PATH" CURL_LOG="$work/curl.log" FORGET_LOG="$work/forget.log" STORE="$work/store" DUMP_LOG="$work/dump.log" INIT_LOG="$work/init.log" \
     RESTIC_REPOSITORY=r RESTIC_PASSWORD=p PGPASSWORD=p PGUSER=u OTEL_EXPORTER_OTLP_ENDPOINT=http://collector \
     "$@" sh "$here/backup.sh" > /dev/null 2>&1 || status=$?
 }
@@ -121,6 +125,24 @@ run WEEKDAY=7 DUMP=truncated
 ok "a dump that does not read back forgets nothing older" [ ! -s "$work/forget.log" ]
 run
 ok "it reads the stored dump back" grep -qx 'dump --tag foliolum --host foliolum latest foliolum.dump' "$work/dump.log"
+
+# A repository that cannot be read may be a wrong address or password: a new one there would report
+# good backups with none of the history. Creating one is asked for (RESTIC_INIT=1).
+run
+ok "a repository that reads is not created again" [ ! -s "$work/init.log" ]
+run CAT_EXIT=1
+ok "an unreadable repository fails the job" [ "$status" != 0 ]
+ok "an unreadable repository is not created anew" [ ! -s "$work/init.log" ]
+ok "an unreadable repository stores nothing" [ ! -s "$work/store" ]
+ok "an unreadable repository is logged as a failure" grep -q '"foliolum backup FAILED"' "$work/curl.log"
+ok "an unreadable repository reports no success time" absent last_success
+run CAT_EXIT=10 RESTIC_INIT=0
+ok "only 1 opts in" [ ! -s "$work/init.log" ]
+run CAT_EXIT=10 RESTIC_INIT=1
+ok "asked for, a missing repository is created" [ -s "$work/init.log" ]
+ok "and backed up to" [ "$status" = 0 ]
+run RESTIC_INIT=1
+ok "asked for, a repository that reads is left alone" [ ! -s "$work/init.log" ]
 
 run CURL_EXIT=7
 ok "a collector that is down does not fail the backup" [ "$status" = 0 ]
