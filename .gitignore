@@ -27,3 +27,4 @@ local.settings.json
 /crates/foliolum-fonts/fonts/
 /crates/foliolum-fonts/web/
 __pycache__/
+/e2e-image-results/

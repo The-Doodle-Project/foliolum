@@ -6,7 +6,7 @@ only if CI passes. By hand: `fj run dispatch foliolum deploy.yml main`. It never
 | Step | Where | What |
 |---|---|---|
 | web | `tdp-linux` | `trunk build` with the size-tuned `web` profile, then `image/prepare.sh dist/web build/image` |
-| image | `tdp-build-foliolum` (doodledeutsch-build) | `docker build` of that context, push to `git.cluster.thedoodleproject.net/fleet/foliolum-app:sha-<commit>-r<run>-<attempt>` (the edge pulls it as `doodlemanage.tail890bc.ts.net:5004/fleet/foliolum-app:…`), `smoke-image.sh` on the pushed image |
+| image | `tdp-build-foliolum` (doodledeutsch-build) | `docker build` of that context, push to `git.cluster.thedoodleproject.net/fleet/foliolum-app:sha-<commit>-r<run>-<attempt>` (the edge pulls it as `doodlemanage.tail890bc.ts.net:5004/fleet/foliolum-app:…`), `smoke-image.sh` and `e2e-image.sh` (the editor in Chromium, under the real policy) on the pushed image |
 | deploy | `edge-deploy-foliolum-app` | `edge-ssh sync foliolum-app-stack` with `doodlessd/`, then `edge-ssh run foliolum-app-stack deploy.sh <image>` |
 
 - **image/**: unprivileged nginx serving the web build, with gzip copies beside the large files.
@@ -22,5 +22,4 @@ only if CI passes. By hand: `fj run dispatch foliolum deploy.yml main`. It never
 
 Try an image locally: `deploy/image/prepare.sh dist/web /tmp/ctx && docker build -t foliolum-app /tmp/ctx && deploy/smoke-image.sh foliolum-app`.
 
-Not checked automatically yet: the editor starting in a real browser under this CSP, and opening and
-exporting a .pub there (checked by hand in Chrome before the first deploy).
+Not checked automatically: opening and exporting a .pub under the release policy.

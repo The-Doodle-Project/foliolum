@@ -9,7 +9,7 @@
 #           wasm-opt -Oz) and the image's build context (deploy/image/prepare.sh), uploaded as an artifact.
 #   image   on tdp-build-foliolum (doodledeutsch-build; host Docker socket, nothing else): builds and pushes
 #           foliolum-app:sha-<commit>-r<run>-<attempt> to the fleet's Forgejo registry, then
-#           smoke-tests the pushed image. The tag
+#           smoke-tests the pushed image, also in a real browser (deploy/e2e-image.sh). The tag
 #           names the run too, so a rebuild of the same commit can never reuse a tag for new bytes
 #           (fleet-mirror re-pulls only when the tag changes).
 #   deploy  on an edge-deploy-foliolum-app runner (doodlemanage or doodlessd2). It reaches the edge
@@ -159,6 +159,21 @@ jobs:
         run: |
           docker pull "$REF"
           deploy/smoke-image.sh "$REF"
+
+      # The editor in a real Chromium, served by this image with its real policy. Red here stops the deploy.
+      - name: Browser smoke on the pushed image
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+        run: deploy/e2e-image.sh "$REF"
+
+      # Traces and screenshots of a failed smoke (v3 artifact action, as everywhere on this Forgejo).
+      - if: failure()
+        uses: actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: image-smoke-results
+          path: e2e-image-results
+          retention-days: 3
+          if-no-files-found: ignore
 
       # The backend, built from its own folder (its own workspace; no DesignCraft).
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
