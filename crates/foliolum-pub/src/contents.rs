@@ -9,6 +9,8 @@ use std::collections::HashMap;
 pub(crate) struct PageInfo {
     pub seq: u32,
     pub shapes: Vec<u32>,
+    /// The drawing object that paints the page behind everything on it.
+    pub background: Option<u32>,
     pub applied_master: Option<u32>,
 }
 #[derive(Default, Clone)]
@@ -99,7 +101,7 @@ fn parse_with_budget(b: &[u8], bytes: usize, items: usize) -> Result<Contents> {
                 }
             }
             0x43 => {
-                let mut page = PageInfo { seq, applied_master: number(&p, 0x0d), ..Default::default() };
+                let mut page = PageInfo { seq, applied_master: number(&p, 0x0d), background: number(&p, 0x0a), ..Default::default() };
                 let mut master = false;
                 for v in &p {
                     if v.key == 2 {

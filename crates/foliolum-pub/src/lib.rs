@@ -43,6 +43,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod background;
 mod borderart;
 mod contents;
 mod escher;
@@ -361,6 +362,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        self.backgrounds()?;
         let shapes = &self.dr.shapes;
         let mut placed = 0usize;
         for sh in shapes {
@@ -788,6 +790,17 @@ impl<'a> Builder<'a> {
         Some(self.swatch(rgb))
     }
 
+    /// A system colour (flag 0x10) is not resolved. As a fill it becomes paper white, not `rgb`'s
+    /// black, which would hide whatever the shape holds: Publisher draws lo-bz95348's system
+    /// colour 17 box white.
+    fn fill_color(&mut self, office: u32) -> Option<String> {
+        if office >> 24 == 0x10 {
+            self.warnings.push("Fills in system colours were approximated with white.".into());
+            return Some(self.swatch([255; 3]));
+        }
+        self.color(office)
+    }
+
     fn rgb(&mut self, office: u32) -> [u8; 3] {
         match office >> 24 {
             0x00 => contents::rgb_of(office),
@@ -858,7 +871,7 @@ impl<'a> Builder<'a> {
             self.warnings.push("Fill transparency was not imported.".into());
         }
         let c = sh.prop(0x0181).unwrap_or(0x00ff_ffff);
-        self.color(c).map_or_else(Fill::none, |s| Fill::swatch(&s))
+        self.fill_color(c).map_or_else(Fill::none, |s| Fill::swatch(&s))
     }
 
     /// MS-ODRAW shaded fills (fillType 4–8) as a gradient swatch. fillFocus is where the last
