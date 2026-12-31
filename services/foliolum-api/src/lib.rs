@@ -2,6 +2,7 @@
 //! `/api/` here). See `README.md` beside this crate.
 pub mod auth;
 pub mod measures;
+mod members;
 pub mod pg;
 pub mod proofread;
 pub mod store;
@@ -39,6 +40,12 @@ pub mod limits {
     pub const NAME_CHARS: usize = 120;
     pub const INVITE_DAYS: i64 = 14;
     pub const INVITE_USES: i32 = 25;
+    /// Template bytes one account may keep saved, across its parishes.
+    pub const ACCOUNT_BYTES: u64 = 200 * 1024 * 1024;
+    /// Template requests worked on at once: each holds tens of MB, and the service has 128 MB.
+    pub const TEMPLATE_REQUESTS_AT_ONCE: usize = 2;
+    /// The last free proofreading slot is kept for someone with no more than this many checks this hour.
+    pub const PROOFREADS_BEFORE_YIELDING: usize = 10;
     /// Proofreading requests per person per hour (the relay's own limit is per app).
     pub const PROOFREADS_PER_HOUR: usize = 40;
     /// Proofreading requests in flight at once, matching the relay's limit for this app.
@@ -72,6 +79,7 @@ pub struct App<S, A> {
     proofreads: Mutex<HashMap<String, VecDeque<Instant>>>,
     in_flight: Arc<tokio::sync::Semaphore>,
     jobs: Mutex<HashMap<Uuid, Job>>,
+    templates_busy: tokio::sync::Semaphore,
 }
 
 impl<S: Store, A: Ai> App<S, A> {
@@ -84,11 +92,12 @@ impl<S: Store, A: Ai> App<S, A> {
             proofreads: Mutex::default(),
             in_flight: Arc::new(tokio::sync::Semaphore::new(limits::PROOFREADS_AT_ONCE)),
             jobs: Mutex::default(),
+            templates_busy: tokio::sync::Semaphore::new(limits::TEMPLATE_REQUESTS_AT_ONCE),
         }
     }
 
-    /// One more proofread for `sub` this hour, if they have any left.
-    fn proofread_allowed(&self, sub: &str) -> bool {
+    /// One more proofread for `sub` this hour, if they have any left: how many that makes.
+    fn proofread_allowed(&self, sub: &str) -> Option<usize> {
         let mut all = self.proofreads.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         all.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < Duration::from_secs(3600)));
@@ -97,10 +106,32 @@ impl<S: Store, A: Ai> App<S, A> {
             q.pop_front();
         }
         if q.len() >= limits::PROOFREADS_PER_HOUR {
-            return false;
+            return None;
         }
         q.push_back(now);
-        true
+        Some(q.len())
+    }
+
+    fn checking(&self, sub: &str) -> bool {
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.values()
+            .any(|j| j.sub == sub && matches!(j.state, JobState::Running) && j.at.elapsed() < Duration::from_secs(limits::PROOFREAD_KEEP_SECS))
+    }
+
+    /// A slot for one more check, or why not. One account has one check running, and the last free
+    /// slot goes only to someone who has not been checking much, so two accounts can't hold the service.
+    fn proofread_slot(&self, sub: &str) -> Res<tokio::sync::OwnedSemaphorePermit> {
+        if self.checking(sub) {
+            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "Your last check is still running. Try again when it finishes."));
+        }
+        let Some(used) = self.proofread_allowed(sub) else {
+            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "That's a lot of proofreading for one hour. Try again a little later."));
+        };
+        let busy = || ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Proofreading is busy. Try again in a moment.");
+        if used > limits::PROOFREADS_BEFORE_YIELDING && self.in_flight.available_permits() < limits::PROOFREADS_AT_ONCE {
+            return Err(busy());
+        }
+        self.in_flight.clone().try_acquire_owned().map_err(|_| busy())
     }
 }
 
@@ -168,18 +199,34 @@ async fn authenticate<S: Store, A: Ai>(State(app): St<S, A>, mut req: Request, n
     }
 }
 
+/// A few template requests at a time: the body is read only once there is room for it.
+async fn template_turn<S: Store, A: Ai>(State(app): St<S, A>, req: Request, next: Next) -> Response {
+    match tokio::time::timeout(Duration::from_secs(20), app.templates_busy.acquire()).await {
+        Ok(Ok(_turn)) => next.run(req).await,
+        _ => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Foliolum's server is busy. Try again in a moment.").into_response(),
+    }
+}
+
 pub fn router<S: Store, A: Ai>(app: Arc<App<S, A>>) -> Router {
+    let turn = middleware::from_fn_with_state(app.clone(), template_turn::<S, A>);
     let signed_in = Router::new()
         .route("/api/me", get(me::<S, A>))
         .route("/api/parishes", post(create_parish::<S, A>))
-        .route("/api/parishes/{id}/invites", post(create_invite::<S, A>))
+        .route("/api/parishes/{id}/invites", get(members::invites::<S, A>).post(create_invite::<S, A>))
+        .route("/api/parishes/{id}/invites/{invite}", delete(members::revoke::<S, A>))
+        .route("/api/parishes/{id}/members", get(members::list::<S, A>))
+        .route("/api/parishes/{id}/members/{sub}", delete(members::remove::<S, A>))
+        .route("/api/invites/preview", post(members::preview::<S, A>))
         .route("/api/parishes/{id}/membership", delete(leave::<S, A>))
         .route("/api/invites/accept", post(accept_invite::<S, A>))
         .route(
             measures::TEMPLATES,
-            get(list_templates::<S, A>).post(put_template::<S, A>).layer(DefaultBodyLimit::max(limits::TEMPLATE_BYTES * 4 / 3 + 64 * 1024)),
+            get(list_templates::<S, A>)
+                .post(put_template::<S, A>)
+                .layer(DefaultBodyLimit::max(limits::TEMPLATE_BYTES * 4 / 3 + 64 * 1024))
+                .layer(turn.clone()),
         )
-        .route("/api/templates/{id}", get(get_template::<S, A>).delete(delete_template::<S, A>))
+        .route("/api/templates/{id}", get(get_template::<S, A>).delete(delete_template::<S, A>).layer(turn))
         .route("/api/proofread", post(proofread::<S, A>).layer(DefaultBodyLimit::max(64 * 1024)))
         .route("/api/proofread/{id}", get(proofread_job::<S, A>))
         .route_layer(middleware::from_fn_with_state(app.clone(), authenticate::<S, A>))
@@ -208,11 +255,11 @@ struct NameBody {
 
 async fn create_parish<S: Store, A: Ai>(State(app): St<S, A>, Extension(c): Extension<Caller>, Json(b): Json<NameBody>) -> Res<Json<Value>> {
     let n = name(&b.name, "parish")?;
-    if app.store.parishes_created(&c.sub).await.map_err(internal)? >= limits::PARISHES_PER_PERSON {
-        return Err(ApiError::new(StatusCode::CONFLICT, format!("You can start up to {} parishes.", limits::PARISHES_PER_PERSON)));
+    match app.store.create_parish(&c.sub, &n).await {
+        Ok(m) => Ok(Json(json!(m))),
+        Err(Guarded::Refused) => Err(ApiError::new(StatusCode::CONFLICT, format!("You can start up to {} parishes.", limits::PARISHES_PER_PERSON))),
+        Err(Guarded::Store(e)) => Err(internal(e)),
     }
-    let m = app.store.create_parish(&c.sub, &n).await.map_err(internal)?;
-    Ok(Json(json!(m)))
 }
 
 fn hash(token: &str) -> [u8; 32] {
@@ -296,6 +343,9 @@ async fn put_template<S: Store, A: Ai>(
         Saved::Full => {
             refused(StatusCode::CONFLICT, format!("A parish can keep up to {} templates. Delete one first.", limits::TEMPLATES_PER_PARISH))
         }
+        Saved::OverQuota => {
+            refused(StatusCode::CONFLICT, format!("Your saved templates would pass {} MB. Delete some you saved first.", limits::ACCOUNT_BYTES >> 20))
+        }
     }
 }
 
@@ -343,14 +393,7 @@ async fn proofread<S: Store, A: Ai>(
             format!("Proofread up to {} characters at a time: select one text box.", proofread::MAX_CHARS),
         ));
     }
-    if !app.proofread_allowed(&c.sub) {
-        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "That's a lot of proofreading for one hour. Try again a little later."));
-    }
-    let slot = app
-        .in_flight
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Proofreading is busy. Try again in a moment."))?;
+    let slot = app.proofread_slot(&c.sub)?;
     let id = Uuid::new_v4();
     {
         let mut jobs = app.jobs.lock().unwrap_or_else(|e| e.into_inner());

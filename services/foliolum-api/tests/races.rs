@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use common::{app_on, call, who};
 use foliolum_api::limits;
 use foliolum_api::proofread::Relay;
-use foliolum_api::store::{Guarded, InviteError, Membership, Memory, Result, Role, Saved, Store, Template, TemplateInfo};
+use foliolum_api::store::{Guarded, Invite, InviteError, Member, Membership, Memory, Result, Role, Saved, Store, Template, TemplateInfo};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -34,8 +34,23 @@ impl Store for Racing {
     async fn parishes_created(&self, sub: &str) -> Result<i64> {
         self.inner.parishes_created(sub).await
     }
-    async fn create_parish(&self, sub: &str, name: &str) -> Result<Membership> {
+    async fn create_parish(&self, sub: &str, name: &str) -> std::result::Result<Membership, Guarded> {
         self.inner.create_parish(sub, name).await
+    }
+    async fn members(&self, parish: Uuid) -> Result<Vec<Member>> {
+        self.inner.members(parish).await
+    }
+    async fn remove_member(&self, admin: &str, parish: Uuid, sub: &str) -> std::result::Result<(), Guarded> {
+        self.inner.remove_member(admin, parish, sub).await
+    }
+    async fn invites(&self, parish: Uuid, now: i64) -> Result<Vec<Invite>> {
+        self.inner.invites(parish, now).await
+    }
+    async fn revoke_invite(&self, parish: Uuid, hash: &[u8]) -> Result<bool> {
+        self.inner.revoke_invite(parish, hash).await
+    }
+    async fn invite_parish(&self, hash: [u8; 32], now: i64) -> Result<Option<String>> {
+        self.inner.invite_parish(hash, now).await
     }
     async fn create_invite(&self, parish: Uuid, sub: &str, hash: [u8; 32], expires: i64, uses: i32) -> std::result::Result<(), Guarded> {
         self.inner.create_invite(parish, sub, hash, expires, uses).await

@@ -10,7 +10,7 @@ mod common;
 use common::db::{database, set_up, urls};
 use foliolum_api::limits::TEMPLATES_PER_PARISH;
 use foliolum_api::pg::{Pg, migrate};
-use foliolum_api::store::{Guarded, InviteError, Role, Saved, Store};
+use foliolum_api::store::{Guarded, InviteError, Membership, Role, Saved, Store};
 
 #[test]
 fn in_ci_a_missing_database_is_a_failure_and_not_a_skip() {
@@ -229,12 +229,16 @@ async fn a_refused_write_says_why_without_the_row_and_leaves_nothing() {
     let stranger = format!("stranger-{}", uuid::Uuid::new_v4().simple());
 
     let long = "Private".repeat(30);
-    let e = s.create_parish(&a, &long).await.unwrap_err();
+    let failed = |r: Result<Membership, Guarded>| match r {
+        Err(Guarded::Store(e)) => e,
+        other => panic!("not a store failure: {other:?}"),
+    };
+    let e = failed(s.create_parish(&a, &long).await);
     assert!(e.starts_with("23514: "), "a check violation: {e}");
     assert!(!e.contains("Private"), "{e}");
     assert_eq!(s.parishes_created(&a).await.unwrap(), 1);
 
-    let e = s.create_parish(&stranger, "St Brigid's").await.unwrap_err();
+    let e = failed(s.create_parish(&stranger, "St Brigid's").await);
     assert!(e.starts_with("23503: ") && !e.contains(&stranger), "a foreign key violation: {e}");
     assert_eq!(s.parishes_created(&stranger).await.unwrap(), 0);
     let e = s.put_template(p, &stranger, "Bulletin", b"x", 1, true).await.unwrap_err();
@@ -273,11 +277,74 @@ async fn saves_arriving_together_cannot_pass_the_template_limit() {
         match t.await.unwrap() {
             Saved::As(_) => saved += 1,
             Saved::Full => full += 1,
-            Saved::NotTheirs => panic!("every name is new"),
+            Saved::NotTheirs | Saved::OverQuota => panic!("every name is new and small"),
         }
     }
     assert_eq!((saved, full), (1, 5));
     assert_eq!(s.templates(p).await.unwrap().len(), TEMPLATES_PER_PARISH);
     // A full parish can still replace what it has.
     assert!(matches!(s.put_template(p, &a, "t0", b"y", 2, true).await.unwrap(), Saved::As(_)));
+}
+
+#[tokio::test]
+async fn people_and_invite_links_are_managed_and_the_limits_hold_in_the_database() {
+    let Some((owner, app_url)) = urls() else { return };
+    set_up(&owner, &app_url).await;
+    let s = std::sync::Arc::new(Pg::new(app_url.parse().unwrap()).unwrap());
+    let (admin, p) = founder(&s, "a").await;
+    let bob = format!("bob-{}", uuid::Uuid::new_v4().simple());
+    s.upsert_user(&bob, "bob@example.org", "Bob").await.unwrap();
+    let now = 1_000_000_000;
+    let hash = new_hash();
+    s.create_invite(p, &admin, hash, now + 100, 3).await.unwrap();
+    assert_eq!(s.invite_parish(hash, now).await.unwrap().as_deref(), Some("St Brigid's"));
+    assert_eq!(s.invite_parish(hash, now + 100).await.unwrap(), None, "expired");
+    s.accept_invite(hash, &bob, now).await.unwrap();
+    let people = s.members(p).await.unwrap();
+    assert_eq!(people.iter().map(|m| (m.sub.as_str(), m.role)).collect::<Vec<_>>(), [(admin.as_str(), Role::Admin), (bob.as_str(), Role::Member)]);
+    let links = s.invites(p, now).await.unwrap();
+    assert_eq!(links.iter().map(|i| (i.hash.clone(), i.expires, i.uses_left)).collect::<Vec<_>>(), [(hash.to_vec(), now + 100, 2)]);
+
+    assert!(matches!(s.remove_member(&bob, p, &admin).await, Err(Guarded::Refused)), "a member removes nobody");
+    assert!(matches!(s.remove_member(&admin, p, &admin).await, Err(Guarded::Refused)), "an admin is not removed");
+    s.remove_member(&admin, p, &bob).await.unwrap();
+    assert_eq!(s.role(&bob, p).await.unwrap(), None);
+    assert!(s.invites(p, now).await.unwrap().is_empty(), "removing someone ends the links");
+
+    let other = new_hash();
+    s.create_invite(p, &admin, other, now + 100, 3).await.unwrap();
+    assert!(!s.revoke_invite(uuid::Uuid::new_v4(), &other).await.unwrap(), "not that parish's");
+    assert!(s.revoke_invite(p, &other).await.unwrap());
+    assert!(!s.revoke_invite(p, &other).await.unwrap());
+
+    // Parishes per person, when the requests arrive at once.
+    let tries: Vec<_> = (0..8)
+        .map(|_| {
+            let (s, admin) = (s.clone(), admin.clone());
+            tokio::spawn(async move { s.create_parish(&admin, "More").await })
+        })
+        .collect();
+    let mut started = Vec::new();
+    for t in tries {
+        started.push(t.await.unwrap());
+    }
+    assert_eq!(started.iter().filter(|r| r.is_ok()).count(), 4, "one was started already");
+    assert!(started.iter().all(|r| matches!(r, Ok(_) | Err(Guarded::Refused))));
+}
+
+#[tokio::test]
+async fn one_accounts_templates_have_a_quota_across_parishes() {
+    let Some((owner, app_url)) = urls() else { return };
+    set_up(&owner, &app_url).await;
+    let s = std::sync::Arc::new(Pg::new(app_url.parse().unwrap()).unwrap());
+    let (a, p) = founder(&s, "a").await;
+    let q = s.create_parish(&a, "Second").await.unwrap().id;
+    let big = vec![0u8; 8 * 1024 * 1024];
+    for i in 0..25 {
+        let saved = s.put_template(if i % 2 == 0 { p } else { q }, &a, &format!("t{i}"), &big, 1, true).await.unwrap();
+        assert!(matches!(saved, Saved::As(_)), "{i}: {saved:?}");
+    }
+    assert_eq!(s.put_template(q, &a, "one more", &big, 2, true).await.unwrap(), Saved::OverQuota);
+    assert!(s.templates(q).await.unwrap().iter().all(|t| t.name != "one more"));
+    assert!(matches!(s.put_template(p, &a, "t0", &big, 3, true).await.unwrap(), Saved::As(_)), "replacing is not adding");
 }

@@ -9,7 +9,9 @@ use base64::engine::general_purpose::STANDARD;
 use common::{app_on, call, send, who};
 use foliolum_api::limits;
 use foliolum_api::proofread::{Ai, AiError};
-use foliolum_api::store::{Guarded, InviteError, Membership, Memory, Result as StoreResult, Role, Saved, Store, Template, TemplateInfo};
+use foliolum_api::store::{
+    Guarded, Invite, InviteError, Member, Membership, Memory, Result as StoreResult, Role, Saved, Store, Template, TemplateInfo,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -37,8 +39,23 @@ impl Store for Down {
     async fn parishes_created(&self, sub: &str) -> StoreResult<i64> {
         self.0.parishes_created(sub).await
     }
-    async fn create_parish(&self, sub: &str, name: &str) -> StoreResult<Membership> {
+    async fn create_parish(&self, sub: &str, name: &str) -> std::result::Result<Membership, Guarded> {
         self.0.create_parish(sub, name).await
+    }
+    async fn members(&self, parish: Uuid) -> StoreResult<Vec<Member>> {
+        self.0.members(parish).await
+    }
+    async fn remove_member(&self, admin: &str, parish: Uuid, sub: &str) -> std::result::Result<(), Guarded> {
+        self.0.remove_member(admin, parish, sub).await
+    }
+    async fn invites(&self, parish: Uuid, now: i64) -> StoreResult<Vec<Invite>> {
+        self.0.invites(parish, now).await
+    }
+    async fn revoke_invite(&self, parish: Uuid, hash: &[u8]) -> StoreResult<bool> {
+        self.0.revoke_invite(parish, hash).await
+    }
+    async fn invite_parish(&self, hash: [u8; 32], now: i64) -> StoreResult<Option<String>> {
+        self.0.invite_parish(hash, now).await
     }
     async fn create_invite(&self, parish: Uuid, sub: &str, hash: [u8; 32], expires: i64, uses: i32) -> Result<(), Guarded> {
         self.0.create_invite(parish, sub, hash, expires, uses).await

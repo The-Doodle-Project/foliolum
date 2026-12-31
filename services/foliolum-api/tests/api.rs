@@ -140,6 +140,10 @@ async fn proofreading_suggests_and_degrades() {
     let job = started["job"].as_str().unwrap();
     assert_eq!(call(&app, "GET", &format!("/api/proofread/{job}"), Some(&token("b", AUD, 300)), None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(call(&app, "GET", &format!("/api/proofread/{}", uuid::Uuid::new_v4()), Some(&a), None).await.0, StatusCode::NOT_FOUND);
+    // One check at a time for each account (#100), so let this one finish.
+    while call(&app, "GET", &format!("/api/proofread/{job}"), Some(&a), None).await.1["status"] == "running" {
+        tokio::task::yield_now().await;
+    }
     let long = "a".repeat(foliolum_api::proofread::MAX_CHARS + 1);
     assert_eq!(call(&app, "POST", "/api/proofread", Some(&a), Some(json!({"text": long}))).await.0, StatusCode::PAYLOAD_TOO_LARGE);
     for _ in 2..foliolum_api::limits::PROOFREADS_PER_HOUR {

@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::limits::TEMPLATES_PER_PARISH;
+use crate::limits::{ACCOUNT_BYTES, PARISHES_PER_PERSON, TEMPLATES_PER_PARISH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,6 +38,23 @@ pub struct Membership {
     pub id: Uuid,
     pub name: String,
     pub role: Role,
+}
+
+/// One person in a parish, as its admins see them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Member {
+    pub sub: String,
+    /// Empty when the account has no name (an email is never used as one).
+    pub name: String,
+    pub role: Role,
+}
+
+/// An invite link that still works. Only its hash is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invite {
+    pub hash: Vec<u8>,
+    pub expires: i64,
+    pub uses_left: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -71,13 +88,15 @@ pub enum Saved {
     NotTheirs,
     /// The name is new and the parish already keeps [`TEMPLATES_PER_PARISH`].
     Full,
+    /// The caller's saved templates, in all parishes, would pass [`ACCOUNT_BYTES`].
+    OverQuota,
 }
 
 impl Saved {
     pub fn id(self) -> Option<Uuid> {
         match self {
             Saved::As(id) => Some(id),
-            Saved::NotTheirs | Saved::Full => None,
+            Saved::NotTheirs | Saved::Full | Saved::OverQuota => None,
         }
     }
 }
@@ -92,7 +111,9 @@ pub enum InviteError {
 /// A write the store refuses on the caller's standing, checked in the same transaction as the write.
 #[derive(Debug)]
 pub enum Guarded {
-    /// Not allowed: for an invite, the caller is no admin of the parish; for leaving, the caller is its last admin.
+    /// Not allowed: for an invite, the caller is no admin of the parish; for leaving, the caller is its last admin;
+    /// for removing a member, the caller is no admin or the other person is one; for starting a parish, the
+    /// caller has started [`PARISHES_PER_PERSON`].
     Refused,
     Store(String),
 }
@@ -105,7 +126,18 @@ pub trait Store: Send + Sync + 'static {
     fn memberships(&self, sub: &str) -> impl Future<Output = Result<Vec<Membership>>> + Send;
     fn role(&self, sub: &str, parish: Uuid) -> impl Future<Output = Result<Option<Role>>> + Send;
     fn parishes_created(&self, sub: &str) -> impl Future<Output = Result<i64>> + Send;
-    fn create_parish(&self, sub: &str, name: &str) -> impl Future<Output = Result<Membership>> + Send;
+    /// Starts a parish with `sub` as its admin; the limit is checked in the same transaction.
+    fn create_parish(&self, sub: &str, name: &str) -> impl Future<Output = std::result::Result<Membership, Guarded>> + Send;
+    /// The parish's people, admins first.
+    fn members(&self, parish: Uuid) -> impl Future<Output = Result<Vec<Member>>> + Send;
+    /// Removes a member who is no admin, and ends the parish's invite links so they can't walk back in.
+    fn remove_member(&self, admin: &str, parish: Uuid, sub: &str) -> impl Future<Output = std::result::Result<(), Guarded>> + Send;
+    /// The invite links that still work at `now`, the soonest to expire first.
+    fn invites(&self, parish: Uuid, now: i64) -> impl Future<Output = Result<Vec<Invite>>> + Send;
+    /// False if the parish has no such invite.
+    fn revoke_invite(&self, parish: Uuid, hash: &[u8]) -> impl Future<Output = Result<bool>> + Send;
+    /// The name of the parish a working invite joins.
+    fn invite_parish(&self, hash: [u8; 32], now: i64) -> impl Future<Output = Result<Option<String>>> + Send;
     /// Records an invite made by `sub`, who must be an admin of the parish (else [`Guarded::Refused`]).
     fn create_invite(
         &self,
@@ -122,7 +154,7 @@ pub trait Store: Send + Sync + 'static {
     fn leave(&self, sub: &str, parish: Uuid) -> impl Future<Output = std::result::Result<(), Guarded>> + Send;
     fn templates(&self, parish: Uuid) -> impl Future<Output = Result<Vec<TemplateInfo>>> + Send;
     /// Saves a template under `name`, replacing the parish's template of that name (another person's
-    /// only when `any`). The limit and the saver are checked in the same transaction as the write.
+    /// only when `any`). The limits and the saver are checked in the same transaction as the write.
     fn put_template(&self, parish: Uuid, sub: &str, name: &str, document: &[u8], now: i64, any: bool) -> impl Future<Output = Result<Saved>> + Send;
     fn template(&self, id: Uuid) -> impl Future<Output = Result<Option<Template>>> + Send;
     /// Deletes the template if `sub` saved it last, or whatever its saver when `any`, checked in the
@@ -179,13 +211,58 @@ impl Store for Memory {
     async fn parishes_created(&self, sub: &str) -> Result<i64> {
         Ok(self.with(|m| m.parishes.values().filter(|(_, by)| by == sub).count() as i64))
     }
-    async fn create_parish(&self, sub: &str, name: &str) -> Result<Membership> {
+    async fn create_parish(&self, sub: &str, name: &str) -> std::result::Result<Membership, Guarded> {
         let id = Uuid::new_v4();
         self.with(|m| {
+            if m.parishes.values().filter(|(_, by)| by == sub).count() as i64 >= PARISHES_PER_PERSON {
+                return Err(Guarded::Refused);
+            }
             m.parishes.insert(id, (name.into(), sub.into()));
             m.members.insert((id, sub.into()), Role::Admin);
-        });
-        Ok(Membership { id, name: name.into(), role: Role::Admin })
+            Ok(Membership { id, name: name.into(), role: Role::Admin })
+        })
+    }
+    async fn members(&self, parish: Uuid) -> Result<Vec<Member>> {
+        Ok(self.with(|m| {
+            let name = |sub: &str| m.users.get(sub).map(|u| u.1.clone()).filter(|n| !n.contains('@')).unwrap_or_default();
+            let mut v: Vec<Member> =
+                m.members.iter().filter(|((p, _), _)| *p == parish).map(|((_, s), r)| Member { sub: s.clone(), name: name(s), role: *r }).collect();
+            v.sort_by(|a, b| (a.role != Role::Admin, &a.name, &a.sub).cmp(&(b.role != Role::Admin, &b.name, &b.sub)));
+            v
+        }))
+    }
+    async fn remove_member(&self, admin: &str, parish: Uuid, sub: &str) -> std::result::Result<(), Guarded> {
+        self.with(|m| {
+            let key = (parish, sub.to_string());
+            if m.members.get(&(parish, admin.to_string())) != Some(&Role::Admin) || m.members.get(&key) == Some(&Role::Admin) {
+                return Err(Guarded::Refused);
+            }
+            if m.members.remove(&key).is_some() {
+                m.invites.retain(|_, i| i.0 != parish);
+            }
+            Ok(())
+        })
+    }
+    async fn invites(&self, parish: Uuid, now: i64) -> Result<Vec<Invite>> {
+        Ok(self.with(|m| {
+            let live = m.invites.iter().filter(|(_, (p, expires, uses, _))| *p == parish && *expires > now && *uses > 0);
+            let mut v: Vec<Invite> =
+                live.map(|(h, (_, expires, uses, _))| Invite { hash: h.to_vec(), expires: *expires, uses_left: *uses }).collect();
+            v.sort_by(|a, b| (a.expires, &a.hash).cmp(&(b.expires, &b.hash)));
+            v
+        }))
+    }
+    async fn revoke_invite(&self, parish: Uuid, hash: &[u8]) -> Result<bool> {
+        Ok(self.with(|m| {
+            let Ok(key) = <[u8; 32]>::try_from(hash) else { return false };
+            m.invites.get(&key).is_some_and(|i| i.0 == parish) && m.invites.remove(&key).is_some()
+        }))
+    }
+    async fn invite_parish(&self, hash: [u8; 32], now: i64) -> Result<Option<String>> {
+        Ok(self.with(|m| {
+            let (parish, _, _, _) = m.invites.get(&hash).filter(|i| i.1 > now && i.2 > 0)?;
+            m.parishes.get(parish).map(|p| p.0.clone())
+        }))
     }
     async fn create_invite(&self, parish: Uuid, sub: &str, hash: [u8; 32], expires: i64, uses: i32) -> std::result::Result<(), Guarded> {
         self.with(|m| {
@@ -247,6 +324,11 @@ impl Store for Memory {
             }
             if found.is_none() && m.templates.values().filter(|(t, _)| t.parish == parish).count() >= TEMPLATES_PER_PARISH {
                 return Saved::Full;
+            }
+            let replaced = found.map(|(id, _)| *id);
+            let others = m.templates.iter().filter(|(id, (t, _))| t.saved_by_sub == sub && Some(**id) != replaced);
+            if others.map(|(_, (t, _))| t.document.len() as u64).sum::<u64>() + document.len() as u64 > ACCOUNT_BYTES {
+                return Saved::OverQuota;
             }
             let id = found.map(|(id, _)| *id).unwrap_or_else(Uuid::new_v4);
             m.templates.insert(id, (Template { parish, name: name.into(), saved_by_sub: sub.into(), document: document.to_vec() }, now));
