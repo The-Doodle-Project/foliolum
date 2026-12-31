@@ -136,6 +136,9 @@ jobs:
           echo "base: ${base}"
           cargo xtask changed-lines --base "${base}"
 
+      - name: Gate reference reader, its counting rules
+        run: node --test gate/pubwork/summarize.test.mjs
+
       - name: Gate machine checks, pubsmith (opens, complete, exports)
         # Every pubsmith file must open, match Publisher's layout export and export a print PDF. The
         # reviewer's verdict isn't a machine check, so --no-review.
