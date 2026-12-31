@@ -4,6 +4,7 @@
 use crate::{Builder, PubError, Result, escher};
 use designcraft_doc::{Asset, AssetId, Content, Fill, Graphic, Item, ItemId, Shape, SpreadRef};
 use designcraft_geom::{Affine, Rect, shapes};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 /// Fill types (MS-ODRAW fillType) that paint a blip.
@@ -31,15 +32,18 @@ impl Builder<'_> {
             wanted.push((SpreadRef::Doc(si), b));
         }
         let dr = self.dr;
+        // One picture per blip and fill type, however many pages use it: a texture's holds a copy
+        // of the picture, and a file can list thousands of pages.
+        let mut made = HashMap::new();
         for (r, seq) in wanted {
             if let Some(sh) = dr.shapes.iter().find(|s| s.seq == Some(seq)) {
-                self.background(sh, r)?;
+                self.background(sh, r, &mut made)?;
             }
         }
         Ok(())
     }
 
-    fn background(&mut self, sh: &escher::EShape, r: SpreadRef) -> Result<()> {
+    fn background(&mut self, sh: &escher::EShape, r: SpreadRef, made: &mut Made) -> Result<()> {
         // fFilled with its "use" bit, as in `fill`.
         if sh.prop(0x01bf).is_some_and(|v| v & 0x0010_0000 != 0 && v & 0x10 == 0) {
             return Ok(());
@@ -52,8 +56,9 @@ impl Builder<'_> {
         let blip = sh.prop(0x0186).filter(|p| *p > 0 && matches!(kind, TEXTURE | PICTURE));
         match blip {
             Some(pib) => {
-                let Some(asset) = self.picture_asset(pib) else { return Ok(()) };
-                let Some(content) = self.background_picture(asset, rect, kind == TEXTURE) else { return Ok(()) };
+                let tiled = kind == TEXTURE;
+                let picture = *made.entry((pib, tiled)).or_insert_with(|| self.background_asset(pib, rect, tiled));
+                let Some(content) = picture.map(|(asset, px)| picture_over(asset, px, rect)) else { return Ok(()) };
                 item.content = content;
                 item.fill = Fill::none();
             }
@@ -67,37 +72,48 @@ impl Builder<'_> {
         self.doc.insert_item(r, item, None).map(|_| ()).map_err(|e| PubError::Malformed(e.to_string()))
     }
 
-    /// The picture over `rect`: stretched, or for a texture, repeated at its own size.
-    fn background_picture(&mut self, asset: AssetId, rect: Rect, tiled: bool) -> Option<Content> {
-        let (mut asset, mut px) = (asset, self.doc.assets.get(&asset)?.pixels?);
-        if tiled {
-            let tile = self.doc.assets.get(&asset)?;
-            let svg = tiles(&tile.mime, tile.data.embedded_bytes()?, px, (rect.width(), rect.height()));
-            px = ((rect.width() * 4.0).round().clamp(1.0, 100_000.0) as u32, (rect.height() * 4.0).round().clamp(1.0, 100_000.0) as u32);
-            let id = AssetId(self.doc.alloc());
-            asset = self.doc.add_asset(Asset {
-                id,
-                name: "background-texture.svg".into(),
-                mime: "image/svg+xml".into(),
-                data: designcraft_doc::AssetData::embedded(svg.into_bytes()),
-                pixels: Some(px),
-                ..Default::default()
-            });
+    /// The picture to lay over `rect` and its size in pixels: the blip itself, or for a texture,
+    /// an SVG of it repeated at its own size.
+    fn background_asset(&mut self, pib: u32, rect: Rect, tiled: bool) -> Option<(AssetId, (u32, u32))> {
+        let asset = self.picture_asset(pib)?;
+        let tile = self.doc.assets.get(&asset)?;
+        let px = tile.pixels?;
+        if !tiled {
+            return Some((asset, px));
         }
-        let size = (f64::from(px.0.max(1)), f64::from(px.1.max(1)));
-        Some(Content::Graphic(Graphic {
-            layer_options: None,
-            asset,
-            size,
-            xf: Affine::translate((rect.x0, rect.y0)) * Affine::scale_non_uniform(rect.width() / size.0, rect.height() / size.1),
-            clip: None,
-            auto_fit: Default::default(),
-            fit_align: 4,
-            crop: [0.0; 4],
-            wrap: Default::default(),
-            fill: Fill::none(),
-        }))
+        let svg = tiles(&tile.mime, tile.data.embedded_bytes()?, px, (rect.width(), rect.height()));
+        let px = ((rect.width() * 4.0).round().clamp(1.0, 100_000.0) as u32, (rect.height() * 4.0).round().clamp(1.0, 100_000.0) as u32);
+        let id = AssetId(self.doc.alloc());
+        let asset = self.doc.add_asset(Asset {
+            id,
+            name: "background-texture.svg".into(),
+            mime: "image/svg+xml".into(),
+            data: designcraft_doc::AssetData::embedded(svg.into_bytes()),
+            pixels: Some(px),
+            ..Default::default()
+        });
+        Some((asset, px))
     }
+}
+
+/// The background pictures made so far, by blip and whether it is tiled.
+type Made = HashMap<(u32, bool), Option<(AssetId, (u32, u32))>>;
+
+/// `asset` (`px` pixels) stretched over `rect`.
+fn picture_over(asset: AssetId, px: (u32, u32), rect: Rect) -> Content {
+    let size = (f64::from(px.0.max(1)), f64::from(px.1.max(1)));
+    Content::Graphic(Graphic {
+        layer_options: None,
+        asset,
+        size,
+        xf: Affine::translate((rect.x0, rect.y0)) * Affine::scale_non_uniform(rect.width() / size.0, rect.height() / size.1),
+        clip: None,
+        auto_fit: Default::default(),
+        fit_align: 4,
+        crop: [0.0; 4],
+        wrap: Default::default(),
+        fill: Fill::none(),
+    })
 }
 
 /// An SVG of `area` points covered with the picture, its pixels at 96 to the inch.
@@ -188,6 +204,22 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(covers_the_page(&items[0], &doc));
         assert_eq!(items[0].fill.swatch, "R=255 G=0 B=0");
+    }
+
+    #[test]
+    fn pages_sharing_a_texture_share_one_picture() {
+        let (mut c, q) = (contents(9), quill::Quill::default());
+        c.pages = vec![c.pages[0].clone(); 3];
+        let dr = drawing(&[(0x0180, 2), (0x0186, 1), (0x01bf, 0x0010_0010)]);
+        let mut b = Builder::new(&c, &q, &dr).unwrap();
+        b.build().unwrap();
+        let mut used = std::collections::BTreeSet::new();
+        for item in b.doc.spreads.iter().flat_map(|s| &s.items) {
+            let Content::Graphic(g) = &item.content else { panic!("a picture") };
+            used.insert(g.asset);
+        }
+        assert_eq!(b.doc.spreads.iter().map(|s| s.items.len()).sum::<usize>(), 3);
+        assert_eq!(used.len(), 1);
     }
 
     #[test]
