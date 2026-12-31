@@ -107,6 +107,16 @@ impl Pg {
     }
 }
 
+/// The bytes `sub` keeps in templates other than this one. Locked for the person, always after the
+/// parish's lock, so their saves in two parishes cannot both take the last of the quota.
+async fn account_bytes_elsewhere(tx: &deadpool_postgres::Transaction<'_>, sub: &str, parish: Uuid, name: &str) -> Result<u64> {
+    let detail = |e: tokio_postgres::Error| e.detail();
+    tx.execute("select pg_advisory_xact_lock(hashtextextended($1::text, 2))", &[&sub]).await.map_err(detail)?;
+    let sql = "select coalesce(sum(length(document)), 0)::bigint from templates where saved_by = $1 and not (parish_id = $2 and name = $3)";
+    let kept: i64 = tx.query_one(sql, &[&sub, &parish, &name]).await.map_err(detail)?.get(0);
+    Ok(kept as u64)
+}
+
 fn role(s: &str) -> Role {
     Role::parse(s).unwrap_or(Role::Member)
 }
@@ -312,17 +322,7 @@ impl Store for Pg {
         if !kept.get::<_, bool>(1) && kept.get::<_, i64>(0) >= TEMPLATES_PER_PARISH as i64 {
             return Ok(Saved::Full);
         }
-        // Then the person's, always after the parish's, for the account's quota across parishes.
-        tx.execute("select pg_advisory_xact_lock(hashtextextended($1::text, 2))", &[&sub]).await.map_err(detail)?;
-        let others: i64 = tx
-            .query_one(
-                "select coalesce(sum(length(document)), 0)::bigint from templates where saved_by = $1 and not (parish_id = $2 and name = $3)",
-                &[&sub, &parish, &name],
-            )
-            .await
-            .map_err(detail)?
-            .get(0);
-        let over = others as u64 + document.len() as u64 > ACCOUNT_BYTES;
+        let over = account_bytes_elsewhere(&tx, sub, parish, name).await? + document.len() as u64 > ACCOUNT_BYTES;
         let row = tx
             .query_opt(
                 "insert into templates (id, parish_id, name, saved_by, updated_at, document) values ($1, $2, $3, $4, to_timestamp($5::bigint), $6)
