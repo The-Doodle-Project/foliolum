@@ -348,3 +348,28 @@ async fn one_accounts_templates_have_a_quota_across_parishes() {
     assert!(s.templates(q).await.unwrap().iter().all(|t| t.name != "one more"));
     assert!(matches!(s.put_template(p, &a, "t0", &big, 3, true).await.unwrap(), Saved::As(_)), "replacing is not adding");
 }
+
+/// Someone being removed who opens their link at the same moment must still end up outside, and
+/// neither request may fail on the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_and_a_rejoin_at_once_leave_the_person_outside() {
+    let Some((owner, app_url)) = urls() else { return };
+    set_up(&owner, &app_url).await;
+    let s = std::sync::Arc::new(Pg::new(app_url.parse().unwrap()).unwrap());
+    let (admin, p) = founder(&s, "a").await;
+    for round in 0..60 {
+        let bob = format!("bob{round}-{}", uuid::Uuid::new_v4().simple());
+        s.upsert_user(&bob, "", "Bob").await.unwrap();
+        let hash = new_hash();
+        s.create_invite(p, &admin, hash, 2_000_000_000, 5).await.unwrap();
+        s.accept_invite(hash, &bob, 1_000_000_000).await.unwrap();
+        let (s1, b1) = (s.clone(), bob.clone());
+        let rejoin = tokio::spawn(async move { s1.accept_invite(hash, &b1, 1_000_000_000).await });
+        let (s2, a2, b2) = (s.clone(), admin.clone(), bob.clone());
+        let remove = tokio::spawn(async move { s2.remove_member(&a2, p, &b2).await });
+        let (rejoin, remove) = (rejoin.await.unwrap(), remove.await.unwrap());
+        assert!(remove.is_ok(), "round {round}: {remove:?}");
+        assert!(!matches!(rejoin, Err(InviteError::Store(_))), "round {round}: {rejoin:?}");
+        assert_eq!(s.role(&bob, p).await.unwrap(), None, "round {round}");
+    }
+}

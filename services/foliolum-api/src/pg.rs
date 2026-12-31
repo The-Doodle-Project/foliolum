@@ -193,10 +193,11 @@ impl Store for Pg {
         if !is_admin(admin) || is_admin(sub) {
             return Err(Guarded::Refused);
         }
-        let gone = tx.execute("delete from memberships where parish_id = $1 and sub = $2", &[&parish, &sub]).await.map_err(store)?;
-        if gone > 0 {
-            tx.execute("delete from invites where parish_id = $1", &[&parish]).await.map_err(store)?;
-        }
+        // The links go first: a join in flight holds its link's row and then writes the membership, so
+        // this takes the two in the same order, and waits for it or makes it find the link gone.
+        let there = "delete from invites where parish_id = $1 and exists (select 1 from memberships where parish_id = $1 and sub = $2)";
+        tx.execute(there, &[&parish, &sub]).await.map_err(store)?;
+        tx.execute("delete from memberships where parish_id = $1 and sub = $2", &[&parish, &sub]).await.map_err(store)?;
         tx.commit().await.map_err(store)?;
         Ok(())
     }
