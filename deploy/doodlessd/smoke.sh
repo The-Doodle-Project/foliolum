@@ -9,7 +9,7 @@
 set -euo pipefail
 name="${1:?usage: smoke.sh <container name>}"
 
-CURL_IMAGE="curlimages/curl:8.22.0"
+CURL_IMAGE="curlimages/curl:8.22.0@sha256:58adaa4e8dca9c988bae2aba4ab3434a0bb2da16bbe3f92dec39ec7785166777"
 BASE="http://127.0.0.1:8080"
 HOST="app.foliolum.app"
 
