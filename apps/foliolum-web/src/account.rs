@@ -340,6 +340,16 @@ impl State {
         self.tokens.is_some()
     }
 
+    /// Takes a renewal's tokens only while the token that was sent is still the sign-in: the person
+    /// may have signed out, or in again, while Claviger answered.
+    pub fn renewed(&mut self, sent: &str, new: Tokens) -> bool {
+        let current = self.tokens.as_ref().is_some_and(|t| t.refresh_token == sent);
+        if current {
+            self.tokens = Some(new);
+        }
+        current
+    }
+
     pub fn want(&mut self, w: Want) {
         if !self.wants.contains(&w) {
             self.wants.push(w);
@@ -380,6 +390,20 @@ mod tests {
         assert_eq!(read_callback("?code=c&state=s", "s"), Ok("c".into()));
         assert!(read_callback("?code=c&state=x", "s").is_err());
         assert!(read_callback("?error=access_denied&state=s", "s").unwrap_err().contains("cancelled"));
+    }
+
+    #[test]
+    fn a_renewal_that_answers_after_sign_out_is_not_kept() {
+        let tokens = |r: &str| Tokens { id_token: "i".into(), expires: 0, refresh_token: r.into() };
+        let mut st = State { tokens: Some(tokens("r1")), ..Default::default() };
+        assert!(st.renewed("r1", tokens("r2")), "the sign-in that asked takes the answer");
+        assert_eq!(st.tokens.as_ref().map(|t| t.refresh_token.as_str()), Some("r2"));
+        st.tokens = None;
+        assert!(!st.renewed("r2", tokens("r3")));
+        assert!(st.tokens.is_none(), "signed out stays signed out");
+        st.tokens = Some(tokens("other"));
+        assert!(!st.renewed("r2", tokens("r3")));
+        assert_eq!(st.tokens.unwrap().refresh_token, "other");
     }
 
     #[test]

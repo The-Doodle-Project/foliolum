@@ -15,7 +15,13 @@ pub(super) fn sign_out() {
         st.message = "Signed out.".into();
         token
     };
-    let Some(token) = token else { return };
+    if let Some(token) = token {
+        revoke(token);
+    }
+}
+
+/// Ends a refresh token at Claviger.
+pub(super) fn revoke(token: String) {
     wasm_bindgen_futures::spawn_local(async move {
         let body = account::revoke_request(&token);
         let (status, _) = fetch("POST", account::REVOKE, Some("application/x-www-form-urlencoded"), Some(body), None).await;

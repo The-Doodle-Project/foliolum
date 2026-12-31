@@ -148,10 +148,14 @@ async fn fresh_token() -> Result<String, String> {
         fetch("POST", account::TOKEN, Some("application/x-www-form-urlencoded"), Some(account::refresh_request(&t.refresh_token)), None).await;
     match account::read_tokens(status, &body, &t.refresh_token) {
         Ok(new) => {
+            let kept = state().renewed(&t.refresh_token, new.clone());
+            if !kept {
+                // Signed out while Claviger answered: end the token it just made, too.
+                people::revoke(new.refresh_token);
+                return Err("Sign in first.".into());
+            }
             remember(Some(&new));
-            let id = new.id_token.clone();
-            state().tokens = Some(new);
-            Ok(id)
+            Ok(new.id_token)
         }
         Err(e) => {
             if account::renewal_refused(status) {
