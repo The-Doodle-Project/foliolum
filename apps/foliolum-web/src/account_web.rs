@@ -6,10 +6,15 @@ use wasm_bindgen::JsCast as _;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 
-use crate::account::{self, Me, State, TemplateInfo, Tokens, Want, state};
+use crate::account::{self, Me, TemplateInfo, Tokens, Want, state};
 use crate::pkce::{base64url, challenge};
 
+mod people;
+use people::{end_something, load_people, preview_invite, sign_out};
+
 const STORE_KEY: &str = "foliolum.session";
+/// The parish last saved to.
+const PARISH_KEY: &str = "foliolum.parish";
 
 fn js(e: JsValue) -> String {
     format!("{e:?}")
@@ -190,8 +195,8 @@ async fn load_me(ctx: &egui::Context) {
                 let mut st = state();
                 st.me = Some(me);
                 st.templates = None;
-                if let Some(invite) = st.invite.take() {
-                    st.want(Want::AcceptInvite(invite));
+                if let Some(invite) = st.invite.clone() {
+                    st.want(Want::PreviewInvite(invite));
                 }
             }
             Err(e) => state().message = format!("Foliolum's server sent something unexpected: {e}"),
@@ -203,6 +208,7 @@ async fn load_me(ctx: &egui::Context) {
 
 /// At start: the invite in the address, and the sign-in kept from last time.
 pub fn start(ctx: &egui::Context, query: &str) {
+    state().last_parish = storage().and_then(|s| s.get_item(PARISH_KEY).ok().flatten()).unwrap_or_default();
     let hash = web_sys::window().and_then(|w| w.location().hash().ok()).unwrap_or_default();
     if let Some(invite) = account::invite_in(&hash).or_else(|| account::invite_in(query)) {
         let mut st = state();
@@ -254,13 +260,7 @@ pub fn run(want: Want, ctx: &egui::Context, document: Option<String>) {
                 Err(e) => state().message = e,
             }
         }
-        Want::SignOut => {
-            remember(None);
-            let mut st = state();
-            let open = st.open;
-            *st = State { open, ..State::default() };
-            st.message = "Signed out.".into();
-        }
+        Want::SignOut => sign_out(),
         Want::LoadMe => wasm_bindgen_futures::spawn_local(async move { load_me(&ctx).await }),
         Want::SignUp { email, password } => {
             busy("Making your account…");
@@ -308,6 +308,13 @@ pub fn run(want: Want, ctx: &egui::Context, document: Option<String>) {
                 load_me(&ctx).await;
             });
         }
+        Want::PreviewInvite(token) => preview_invite(token, ctx),
+        Want::LoadPeople(parish) => wasm_bindgen_futures::spawn_local(async move { load_people(parish, &ctx).await }),
+        Want::RemoveMember { parish, sub } => {
+            let sub = js_sys::encode_uri_component(&sub).as_string().unwrap_or_default();
+            end_something(format!("parishes/{parish}/members/{sub}"), "Removing…", parish, ctx);
+        }
+        Want::RevokeInvite { parish, id } => end_something(format!("parishes/{parish}/invites/{id}"), "Revoking the link…", parish, ctx),
         Want::AcceptInvite(token) => {
             busy("Joining the parish…");
             wasm_bindgen_futures::spawn_local(async move {
@@ -350,6 +357,10 @@ pub fn run(want: Want, ctx: &egui::Context, document: Option<String>) {
                 state().message = "Open the document to share first.".into();
                 return;
             };
+            if let Some(s) = storage() {
+                let _ = s.set_item(PARISH_KEY, &parish);
+            }
+            state().last_parish = parish.clone();
             busy("Saving to the parish…");
             wasm_bindgen_futures::spawn_local(async move {
                 let r = api("POST", &format!("parishes/{parish}/templates"), Some(json!({"name": name, "document": document}))).await.map(|_| {

@@ -19,11 +19,19 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use serde::Deserialize;
 use serde_json::Value;
 
+mod dialog;
+mod people;
 mod templates;
+pub use dialog::Dialog;
+use dialog::{field, retry_loading};
+#[cfg(target_arch = "wasm32")]
+pub use people::InviteLink;
+pub use people::People;
 pub use templates::{SaveDialog, start_section};
 
 pub const AUTHORIZE: &str = "https://sso.claviger.app/oidc/authorize";
 pub const TOKEN: &str = "https://sso.claviger.app/oidc/oauth/token";
+pub const REVOKE: &str = "https://sso.claviger.app/oidc/revoke";
 /// Claviger's user collection for Foliolum, where "Create account" posts (sign-up is open).
 pub const SIGN_UP: &str = "https://sso.claviger.app/api/collections/foliolum_users/records";
 pub const CLIENT_ID: &str = "foliolum-app";
@@ -59,6 +67,15 @@ pub fn code_request(code: &str, verifier: &str) -> String {
         .append_pair("redirect_uri", REDIRECT)
         .append_pair("client_id", CLIENT_ID)
         .append_pair("code_verifier", verifier)
+        .finish()
+}
+
+/// The request that ends a refresh token at Claviger, when the person signs out.
+pub fn revoke_request(refresh_token: &str) -> String {
+    form_urlencoded::Serializer::new(String::new())
+        .append_pair("token", refresh_token)
+        .append_pair("token_type_hint", "refresh_token")
+        .append_pair("client_id", CLIENT_ID)
         .finish()
 }
 
@@ -255,7 +272,19 @@ pub enum Want {
     CreateParish(String),
     Invite(String),
     Leave(String),
+    /// Ask which parish an invite link joins, before joining it.
+    PreviewInvite(String),
     AcceptInvite(String),
+    /// A parish's members and invite links, for its admin.
+    LoadPeople(String),
+    RemoveMember {
+        parish: String,
+        sub: String,
+    },
+    RevokeInvite {
+        parish: String,
+        id: String,
+    },
     LoadTemplates,
     /// Save the open document to a parish under a name (the shell adds the bytes).
     SaveTemplate {
@@ -291,6 +320,14 @@ pub struct State {
     pub loading_templates: bool,
     /// A template whose deletion waits for a yes: (id, name).
     pub confirm_delete: Option<(String, String)>,
+    /// The invite waiting for a yes: (token, parish name).
+    pub join: Option<(String, String)>,
+    /// The members and links an admin is looking at.
+    pub people: Option<People>,
+    /// A member whose removal waits for a yes: (sub, name).
+    pub confirm_remove: Option<(String, String)>,
+    /// The parish last saved to, so the save dialog doesn't pick one by its name (#101).
+    pub last_parish: String,
     /// A template fetched to open: (name, base64 of the .designcraft file).
     pub opened: Option<(String, String)>,
     pub wants: Vec<Want>,
@@ -320,175 +357,6 @@ pub fn state() -> MutexGuard<'static, State> {
     S.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The account dialog's own fields (what is being typed).
-#[derive(Default)]
-pub struct Dialog {
-    creating: bool,
-    email: String,
-    password: String,
-    again: String,
-    parish: String,
-    local: String,
-}
-
-fn field(ui: &mut egui::Ui, label: &str, text: &mut String, password: bool) {
-    ui.horizontal(|ui| {
-        let l = ui.add_sized([130.0, 20.0], egui::Label::new(label));
-        ui.add(egui::TextEdit::singleline(text).password(password).desired_width(240.0).min_size(egui::vec2(240.0, 0.0))).labelled_by(l.id);
-    });
-}
-
-impl Dialog {
-    /// Draws "Your account and parish" while [`State::open`].
-    pub fn show(&mut self, ctx: &egui::Context) {
-        let mut st = state();
-        if !st.open {
-            return;
-        }
-        let mut open = true;
-        let at = ctx.content_rect().center_top() + egui::vec2(0.0, 140.0);
-        egui::Window::new("Your account and parish")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(440.0)
-            .pivot(egui::Align2::CENTER_TOP)
-            .default_pos(at)
-            .show(ctx, |ui| {
-                if st.signed_in() {
-                    self.signed_in(ui, &mut st);
-                } else {
-                    self.signed_out(ui, &mut st);
-                }
-                if let Some(b) = &st.busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(b.as_str());
-                    });
-                }
-                for m in [&st.message, &self.local] {
-                    if !m.is_empty() {
-                        ui.label(egui::RichText::new(m.as_str()).small());
-                    }
-                }
-            });
-        st.open = open;
-    }
-
-    fn signed_out(&mut self, ui: &mut egui::Ui, st: &mut State) {
-        ui.label("Sign in to share templates with your parish and to proofread with AI. Foliolum works without an account too.");
-        if st.invite.is_some() {
-            ui.label(egui::RichText::new("You've been invited to a parish. Sign in or create an account to join it.").strong());
-        }
-        ui.add_space(6.0);
-        if let Some(id) = st.waiting {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Finish signing in in the Claviger window…");
-                if ui.small_button("Cancel").clicked() && st.waiting == Some(id) {
-                    st.waiting = None;
-                }
-            });
-            return;
-        }
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.creating, false, "I have an account");
-            ui.selectable_value(&mut self.creating, true, "Create an account");
-        });
-        ui.separator();
-        if !self.creating {
-            if ui.button("Sign in with Claviger").clicked() {
-                st.message.clear();
-                st.want(Want::SignIn);
-            }
-            ui.label(egui::RichText::new("Opens Claviger, our sign-in service, in a small window.").small());
-            return;
-        }
-        field(ui, "Email", &mut self.email, false);
-        field(ui, "Password", &mut self.password, true);
-        field(ui, "Password again", &mut self.again, true);
-        ui.label(
-            egui::RichText::new(format!(
-                "At least {MIN_PASSWORD} characters. After the account is made, Claviger asks for this password once more to sign you in."
-            ))
-            .small(),
-        );
-        if ui.add_enabled(st.busy.is_none(), egui::Button::new("Create account")).clicked() {
-            match check_sign_up(&self.email, &self.password, &self.again) {
-                Ok(()) => {
-                    self.local.clear();
-                    st.message.clear();
-                    st.want(Want::SignUp { email: self.email.trim().to_string(), password: std::mem::take(&mut self.password) });
-                    self.again.clear();
-                }
-                Err(why) => self.local = why,
-            }
-        }
-    }
-
-    fn signed_in(&mut self, ui: &mut egui::Ui, st: &mut State) {
-        let (name, email) = st.me.as_ref().map(|m| (m.name.clone(), m.email.clone())).unwrap_or_default();
-        if crate::names::account_header(ui, &name, &email) {
-            st.want(Want::SignOut);
-        }
-        ui.separator();
-        if st.me.is_none() {
-            retry_loading(ui, st);
-            return;
-        }
-        let parishes = st.parishes().to_vec();
-        if parishes.is_empty() {
-            ui.label("You're not in a parish yet. Start one for your parish office, or ask its admin for an invite link.");
-        }
-        for p in &parishes {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&p.name).strong());
-                ui.label(egui::RichText::new(if p.is_admin() { "admin" } else { "member" }).small());
-                if p.is_admin() && ui.small_button("Invite people").clicked() {
-                    st.want(Want::Invite(p.id.clone()));
-                }
-                if ui.small_button("Leave").clicked() {
-                    st.want(Want::Leave(p.id.clone()));
-                }
-            });
-            if let Some(link) = st.links.get(&p.id).cloned() {
-                ui.horizontal(|ui| {
-                    let mut shown = link.clone();
-                    ui.add(egui::TextEdit::singleline(&mut shown).desired_width(300.0).min_size(egui::vec2(300.0, 0.0)))
-                        .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Invite link"));
-                    if ui.small_button("Copy").clicked() {
-                        ui.ctx().copy_text(link.clone());
-                    }
-                });
-                ui.label(egui::RichText::new("Send this link to the people who should join. It works for 14 days, for up to 25 people.").small());
-            }
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let l = ui.label("Start a parish");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.parish)
-                    .hint_text("St Brigid's, Riverside")
-                    .desired_width(220.0)
-                    .min_size(egui::vec2(220.0, 0.0)),
-            )
-            .labelled_by(l.id);
-            if ui.add_enabled(!self.parish.trim().is_empty() && st.busy.is_none(), egui::Button::new("Start")).clicked() {
-                st.want(Want::CreateParish(std::mem::take(&mut self.parish).trim().to_string()));
-            }
-        });
-    }
-}
-
-/// Signed in, but who this is hasn't arrived (yet, or because the server couldn't be reached).
-fn retry_loading(ui: &mut egui::Ui, st: &mut State) {
-    ui.label(egui::RichText::new("Your parish isn't loaded yet.").small());
-    if ui.small_button("Try again").clicked() {
-        st.message.clear();
-        st.want(Want::LoadMe);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,6 +376,7 @@ mod tests {
             "grant_type=authorization_code&code=c1&redirect_uri=https%3A%2F%2Fapp.foliolum.app%2Fauth%2Fcallback&client_id=foliolum-app&code_verifier=v1"
         );
         assert_eq!(refresh_request("r+1"), "grant_type=refresh_token&refresh_token=r%2B1&client_id=foliolum-app");
+        assert_eq!(revoke_request("r+1"), "token=r%2B1&token_type_hint=refresh_token&client_id=foliolum-app");
         assert_eq!(read_callback("?code=c&state=s", "s"), Ok("c".into()));
         assert!(read_callback("?code=c&state=x", "s").is_err());
         assert!(read_callback("?error=access_denied&state=s", "s").unwrap_err().contains("cancelled"));

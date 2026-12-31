@@ -66,7 +66,7 @@ impl SaveDialog {
     fn form(&mut self, ui: &mut egui::Ui, st: &mut State) -> Option<(String, String)> {
         ui.label("Everyone in the parish can open it from the start screen. Saving again under the same name replaces it.");
         ui.add_space(4.0);
-        self.pick_parish(ui, st.parishes());
+        self.pick_parish(ui, st.parishes(), &st.last_parish);
         field(ui, "Template name", &mut self.name, false);
         let taken = self.taken(st);
         if let Some((name, may_replace)) = &taken {
@@ -80,7 +80,11 @@ impl SaveDialog {
         if st.loading_templates {
             ui.label(egui::RichText::new("Checking the parish's templates…").small());
         }
-        let ready = !self.name.trim().is_empty() && st.busy.is_none() && !st.loading_templates && taken.as_ref().is_none_or(|(_, may)| *may);
+        let ready = !self.parish.is_empty()
+            && !self.name.trim().is_empty()
+            && st.busy.is_none()
+            && !st.loading_templates
+            && taken.as_ref().is_none_or(|(_, may)| *may);
         let button = if taken.is_some() { "Replace it" } else { "Save to the parish" };
         let pressed = ui.add_enabled(ready, egui::Button::new(button)).clicked();
         if let Some(b) = &st.busy {
@@ -95,21 +99,30 @@ impl SaveDialog {
         pressed.then(|| (self.parish.clone(), self.name.trim().to_string()))
     }
 
-    fn pick_parish(&mut self, ui: &mut egui::Ui, parishes: &[Parish]) {
-        if !parishes.iter().any(|p| p.id == self.parish) {
-            self.parish = parishes.first().map(|p| p.id.clone()).unwrap_or_default();
+    /// With several parishes the person chooses, or gets the one they saved to last: never just the
+    /// first by name, where a look-alike could sit (#101).
+    fn pick_parish(&mut self, ui: &mut egui::Ui, parishes: &[Parish], last: &str) {
+        let known = |id: &str| parishes.iter().any(|p| p.id == id);
+        if !known(&self.parish) {
+            self.parish = match parishes {
+                [only] => only.id.clone(),
+                _ if known(last) => last.to_string(),
+                _ => String::new(),
+            };
         }
         if parishes.len() < 2 {
             return;
         }
+        let label = |p: &Parish| format!("{} ({})", p.name, p.role);
         ui.horizontal(|ui| {
-            ui.label("Parish");
-            let current = parishes.iter().find(|p| p.id == self.parish).map(|p| p.name.clone()).unwrap_or_default();
-            egui::ComboBox::from_id_salt("template_parish").selected_text(current).show_ui(ui, |ui| {
+            let l = ui.label("Parish");
+            let current = parishes.iter().find(|p| p.id == self.parish).map(label).unwrap_or_else(|| "Choose a parish".into());
+            let pick = egui::ComboBox::from_id_salt("template_parish").selected_text(current).show_ui(ui, |ui| {
                 for p in parishes {
-                    ui.selectable_value(&mut self.parish, p.id.clone(), &p.name);
+                    ui.selectable_value(&mut self.parish, p.id.clone(), label(p));
                 }
             });
+            pick.response.labelled_by(l.id);
         });
     }
 
@@ -291,6 +304,25 @@ mod tests {
         h.get_by_label("Replace it").click();
         h.run();
         assert_eq!(h.state().2, None);
+    }
+
+    #[test]
+    fn with_two_parishes_none_is_picked_by_its_name() {
+        let two = |last: &str| {
+            let mut st = parish("admin");
+            st.me.as_mut().unwrap().parishes.push(Parish { id: "p2".into(), name: "Zion".into(), role: "member".into() });
+            st.last_parish = last.into();
+            st
+        };
+        let mut h = save_screen(two(""), "Flyer");
+        h.get_by_label("Save to the parish").click();
+        h.run();
+        assert_eq!(h.state().2, None, "nothing is saved until a parish is chosen");
+
+        let mut h = save_screen(two("p2"), "Flyer");
+        h.get_by_label("Save to the parish").click();
+        h.run();
+        assert_eq!(h.state().2, Some(("p2".into(), "Flyer".into())));
     }
 
     #[test]
