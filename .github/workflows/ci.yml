@@ -121,7 +121,12 @@ jobs:
           FOLIOLUM_TEST_ADMIN_URL: postgres://postgres:ci-only-throwaway@postgres:5432/foliolum
           FOLIOLUM_TEST_OWNER_URL: postgres://foliolum_owner:ci-owner@postgres:5432/foliolum
           FOLIOLUM_TEST_APP_URL: postgres://foliolum_app:ci-app@postgres:5432/foliolum
-        run: cargo xtask coverage
+        # The target dir outlives the job, and llvm-cov counts any older build of a crate left in it against
+        # today's source (run 127: foliolum-web read 86.0% instead of 89.1%). So drop our own crates first.
+        run: |
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov clean --workspace --manifest-path services/foliolum-api/Cargo.toml
+          cargo xtask coverage
 
       - name: Changed-line coverage (85%)
         # On main (deploy.yml) the base is the commit before the push; on a branch run, origin/main.
@@ -135,6 +140,9 @@ jobs:
           fi
           echo "base: ${base}"
           cargo xtask changed-lines --base "${base}"
+
+      - name: Gate reference reader, its counting rules
+        run: node --test gate/pubwork/summarize.test.mjs
 
       - name: Gate machine checks, pubsmith (opens, complete, exports)
         # Every pubsmith file must open, match Publisher's layout export and export a print PDF. The
@@ -444,6 +452,12 @@ jobs:
           shellcheck --severity=style "${files[@]}"
       - name: Backup script (stand-ins for the database, bucket and collector)
         run: sh deploy/backup/test.sh
+      - name: Public address check (stand-in curl)
+        run: bash deploy/check-live-test.sh
+      - name: Deploy script (stand-ins for docker)
+        run: bash deploy/deploy-test.sh
+      - name: Unattended workflows page on failure
+        run: bash scripts/check-failure-notice.sh
       - name: hadolint (checksum pinned)
         run: |
           set -euo pipefail

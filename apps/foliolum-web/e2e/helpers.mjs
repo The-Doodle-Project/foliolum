@@ -17,7 +17,9 @@ export async function compare(page, a, b = "") {
   return page.evaluate(
     async ([x, y]) => {
       const read = async (b64) => {
-        const bmp = await createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob());
+        // Decoded here, not fetched: the release image's policy does not allow connecting to data: URLs.
+        const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const bmp = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
         const g = new OffscreenCanvas(bmp.width, bmp.height).getContext("2d");
         g.drawImage(bmp, 0, 0);
         return g.getImageData(0, 0, bmp.width, bmp.height);

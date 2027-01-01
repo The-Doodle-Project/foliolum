@@ -12,4 +12,7 @@ minimum_test_timeout = 30
 exclude_re = [
   # The JWKS refetch throttle: `<` and `<=` differ only at elapsed == exactly 60 s (run 29).
   'replace < with <= in Verifier::key',
+  # The key age check: `<` and `<=` differ only when elapsed is exactly max_age, which no test can arrange on
+  # an Instant (run 125).
+  'replace < with <= in Verifier::young_key',
 ]

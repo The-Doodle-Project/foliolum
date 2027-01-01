@@ -9,7 +9,7 @@
 #           wasm-opt -Oz) and the image's build context (deploy/image/prepare.sh), uploaded as an artifact.
 #   image   on tdp-build-foliolum (doodledeutsch-build; host Docker socket, nothing else): builds and pushes
 #           foliolum-app:sha-<commit>-r<run>-<attempt> to the fleet's Forgejo registry, then
-#           smoke-tests the pushed image. The tag
+#           smoke-tests the pushed image, also in a real browser (deploy/e2e-image.sh). The tag
 #           names the run too, so a rebuild of the same commit can never reuse a tag for new bytes
 #           (fleet-mirror re-pulls only when the tag changes).
 #   deploy  on an edge-deploy-foliolum-app runner (doodlemanage or doodlessd2). It reaches the edge
@@ -89,6 +89,8 @@ jobs:
         run: trunk build
 
       - name: Image context (files, gzip copies, CSP hashes)
+        env:
+          FOLIOLUM_COMMIT: ${{ env.SHA }}
         run: deploy/image/prepare.sh dist/web build/image
 
       # Forgejo 15 supports only the v3 artifact actions (v4+ fail with GHESNotSupportedError).
@@ -153,9 +155,25 @@ jobs:
       - name: Smoke the pushed image
         env:
           REF: ${{ steps.ref.outputs.ref }}
+          EXPECT_COMMIT: ${{ env.SHA }}
         run: |
           docker pull "$REF"
           deploy/smoke-image.sh "$REF"
+
+      # The editor in a real Chromium, served by this image with its real policy. Red here stops the deploy.
+      - name: Browser smoke on the pushed image
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+        run: deploy/e2e-image.sh "$REF"
+
+      # Traces and screenshots of a failed smoke (v3 artifact action, as everywhere on this Forgejo).
+      - if: failure()
+        uses: actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
+        with:
+          name: image-smoke-results
+          path: e2e-image-results
+          retention-days: 3
+          if-no-files-found: ignore
 
       # The backend, built from its own folder (its own workspace; no DesignCraft).
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
@@ -253,8 +271,7 @@ jobs:
         run: /etc/edge-deploy/edge-ssh run foliolum-app-stack deploy.sh "$REF" "$API" "$BACKUP"
 
       # Through Cloudflare. Skipped until the APP_URL variable is set, so a deploy before DNS exists
-      # is not red. Asks for HTML the way a browser does (Accept: text/html), which is when Cloudflare
-      # would inject its analytics beacon; the page must arrive without it.
+      # is not red. The page must be the one built from this run's commit (deploy/check-live.sh).
       - name: The public address serves the new build
         env:
           APP_URL: ${{ vars.APP_URL }}
@@ -263,23 +280,7 @@ jobs:
             echo "::notice::APP_URL is not set; the public address was not checked"
             exit 0
           fi
-          ua="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
-          for _ in $(seq 1 15); do
-            headers="$(curl -sS --max-time 10 -A "$ua" -o /dev/null -D - "${APP_URL}/" || true)"
-            body="$(curl -sS --compressed --max-time 10 -A "$ua" -H 'Accept: text/html,application/xhtml+xml' "${APP_URL}/" || true)"
-            if grep -qi "^content-security-policy: default-src 'none'" <<<"$headers" &&
-               grep -qF 'Based on DesignCraft.' <<<"$body"; then
-              if grep -qF cloudflareinsights <<<"$body"; then
-                echo "::error::${APP_URL}/ carries Cloudflare's analytics beacon, which the CSP blocks (Cache-Control: no-transform missing?)"
-                exit 1
-              fi
-              echo "${APP_URL}/ serves the editor"
-              exit 0
-            fi
-            sleep 4
-          done
-          echo "::error::${APP_URL}/ did not serve the editor"
-          exit 1
+          deploy/check-live.sh "$APP_URL" "$SHA"
 
   # Any failure above pages ntfy. On the light pool, not the deploy runner, so a dead deploy runner still produces
   # a notice. Not the one-slot build runner either: Forgejo holds even a job it will skip until a runner on its

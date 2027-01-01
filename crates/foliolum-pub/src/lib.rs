@@ -43,6 +43,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod background;
 mod borderart;
 mod contents;
 mod escher;
@@ -251,6 +252,11 @@ pub fn import_pub_with(bytes: &[u8], prepare: impl FnOnce(&mut Document)) -> Res
     Ok(Imported { document: b.doc, warnings, notes })
 }
 
+/// Different BorderArt borders (a design at a width) read from one file.
+const MAX_BORDERS: usize = 64;
+/// A BorderArt's pictures, or why they could not be read.
+type Pieces = std::result::Result<std::rc::Rc<[borderart::Piece]>, String>;
+
 struct Builder<'a> {
     c: &'a contents::Contents,
     q: &'a quill::Quill,
@@ -262,6 +268,9 @@ struct Builder<'a> {
     /// Master page sequence number → parent spread index.
     parents: HashMap<u32, usize>,
     pictures: HashMap<u32, Option<AssetId>>,
+    /// Each BorderArt's pieces at one width, read once however many frames use them: a file could
+    /// otherwise make every frame read them again and hang the tab (#102). `Err` is why it failed.
+    borders: HashMap<(usize, i32), Pieces>,
     /// Text id → the frames showing it, with their position in the chain of linked frames.
     chains: BTreeMap<u32, Vec<(u32, ItemId)>>,
     /// Linked frames after the first, created empty: their insets and vertical justification,
@@ -310,6 +319,7 @@ impl<'a> Builder<'a> {
             page_h,
             parents: HashMap::new(),
             pictures: HashMap::new(),
+            borders: HashMap::new(),
             chains: BTreeMap::new(),
             followers: Vec::new(),
             wordart: HashSet::new(),
@@ -352,6 +362,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        self.backgrounds()?;
         let shapes = &self.dr.shapes;
         let mut placed = 0usize;
         for sh in shapes {
@@ -779,6 +790,17 @@ impl<'a> Builder<'a> {
         Some(self.swatch(rgb))
     }
 
+    /// A system colour (flag 0x10) is not resolved. As a fill it becomes paper white, not `rgb`'s
+    /// black, which would hide whatever the shape holds: Publisher draws lo-bz95348's system
+    /// colour 17 box white.
+    fn fill_color(&mut self, office: u32) -> Option<String> {
+        if office >> 24 == 0x10 {
+            self.warnings.push("Fills in system colours were approximated with white.".into());
+            return Some(self.swatch([255; 3]));
+        }
+        self.color(office)
+    }
+
     fn rgb(&mut self, office: u32) -> [u8; 3] {
         match office >> 24 {
             0x00 => contents::rgb_of(office),
@@ -849,7 +871,7 @@ impl<'a> Builder<'a> {
             self.warnings.push("Fill transparency was not imported.".into());
         }
         let c = sh.prop(0x0181).unwrap_or(0x00ff_ffff);
-        self.color(c).map_or_else(Fill::none, |s| Fill::swatch(&s))
+        self.fill_color(c).map_or_else(Fill::none, |s| Fill::swatch(&s))
     }
 
     /// MS-ODRAW shaded fills (fillType 4–8) as a gradient swatch. fillFocus is where the last
@@ -967,28 +989,46 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The eight-or-fewer pictures of a BorderArt, drawn at `width` EMU, from the cache.
+    fn border_pieces(&mut self, art: &borderart::BorderArt, index: usize, width: i32) -> Pieces {
+        if let Some(known) = self.borders.get(&(index, width)) {
+            return known.clone();
+        }
+        if self.borders.len() >= MAX_BORDERS {
+            return Err("This file uses too many different BorderArt borders; the rest have a plain line instead.".into());
+        }
+        let unreadable = || format!("The BorderArt \"{}\" has a picture that could not be read; its frame has a plain line instead.", art.name);
+        let mut read = || -> Pieces {
+            let mut pieces = Vec::with_capacity(art.pieces.len());
+            for data in &art.pieces {
+                let svg = metafile::wmf_to_svg(data, (width, width)).ok_or_else(unreadable)?;
+                self.warnings.extend(svg.warnings.iter().map(|w| (*w).to_string()));
+                pieces.push(borderart::piece(&svg.data).ok_or_else(unreadable)?);
+            }
+            Ok(pieces.into())
+        };
+        let pieces = read();
+        self.borders.insert((index, width), pieces.clone());
+        pieces
+    }
+
     /// The BorderArt around a frame, as one SVG picture over it (docs/pub-format/borderart.md).
     /// Its width is the frame's line width. Returns that width (pt) if it was drawn; if not, the
     /// frame keeps its plain line and a warning says why.
     fn border_art(&mut self, r: SpreadRef, rect: Rect, xf: Affine, sh: &escher::EShape, index: usize) -> Option<f64> {
-        let Some(art) = self.c.border_arts.get(index).cloned().flatten() else {
+        let Some(art) = self.c.border_arts.get(index).and_then(Option::as_ref) else {
             self.warnings.push("A BorderArt border could not be read; its frame has a plain line instead.".into());
             return None;
         };
         let width_emu = sh.prop(0x01cb).or(art.size_emu).filter(|w| *w > 0).unwrap_or(12_700);
         let b = pt(f64::from(width_emu));
-        let size = (width_emu as i32, width_emu as i32);
-        let mut pieces = Vec::with_capacity(art.pieces.len());
-        for data in &art.pieces {
-            let Some(svg) = metafile::wmf_to_svg(data, size) else {
-                self.warnings
-                    .push(format!("The BorderArt \"{}\" has a picture that could not be read; its frame has a plain line instead.", art.name));
+        let pieces = match self.border_pieces(art, index, width_emu as i32) {
+            Ok(pieces) => pieces,
+            Err(why) => {
+                self.warnings.push(why);
                 return None;
-            };
-            self.warnings.extend(svg.warnings.iter().map(|w| (*w).to_string()));
-            let piece = borderart::piece(&svg.data)?;
-            pieces.push(piece);
-        }
+            }
+        };
         let places = art.places.map(|i| &pieces[i]);
         let Some(svg) = borderart::svg(places, rect.width(), rect.height(), b) else {
             self.warnings.push(format!("The BorderArt \"{}\" is wider than its frame allows; the frame has a plain line instead.", art.name));
@@ -1586,6 +1626,12 @@ mod tests {
         assert_eq!(asset.mime, "image/svg+xml");
         assert!(designcraft_images::svg_tree(asset.data.embedded_bytes().unwrap()).is_some());
         assert_eq!(border.bounds(), text.bounds());
+        // A second frame with the same border uses the pictures already read.
+        let mut again = frame(1, 120.0);
+        again.props = line.into();
+        b.place(&again, SpreadRef::Doc(0), 0).unwrap();
+        assert_eq!(b.borders.len(), 1);
+        assert!(matches!(b.doc.spreads[0].items.last().unwrap().content, Content::Graphic(_)));
         // A definition that isn't there: the plain line stays, with a warning.
         let mut sh = frame(2, 50.0);
         sh.props = line.into();

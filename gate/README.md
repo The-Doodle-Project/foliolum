@@ -91,7 +91,8 @@ Having **less** than the reader found (a missing text box, picture, shape, table
 changed text) fails. Having **more** is noted in `results.jsonl`, not failed: the reader doesn't see
 newer WordArt, for one, and the reviewer judges what is drawn. Where libmspub draws one thing as two,
 the summaries count it the way foliolum-pub imports it: a text box's fill or holding shape, an outline
-drawn over a shape or picture, a picture cropped to a shape, and WordArt as text. A shortfall in shapes
+drawn over a shape or picture, a picture cropped to a shape, and WordArt as text. The white strips
+libmspub paints behind BorderArt tiles are not counted (`gate/pubwork/summarize.mjs`). A shortfall in shapes
 is excused, with a note, up to the number of extra text boxes we have, because WordArt the reader can't
 read may reach it as a bare shape. Empty pages the reader leaves out are noted, and a page with nothing of its own (only what its master
 page shows) counts as empty for this. If the reader can't read

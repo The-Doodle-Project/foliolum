@@ -98,6 +98,19 @@
       ]
     },
     {
+      "id": "parish-members",
+      "name": "Manage who is in your parish",
+      "status": "building",
+      "summary": "Parish admins see who has joined, remove people and cancel invite links.",
+      "audiences": [
+        "admin"
+      ],
+      "sources": [
+        "apps/foliolum-web/src/account/people.rs",
+        "services/foliolum-api/src/members.rs"
+      ]
+    },
+    {
       "id": "parish-sharing",
       "name": "Share templates with your parish",
       "status": "ready",

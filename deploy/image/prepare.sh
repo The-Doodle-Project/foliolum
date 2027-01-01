@@ -6,6 +6,8 @@
 # - copies the web build to <out>/html, with a gzip copy of every file over 1 KB (nginx gzip_static);
 # - writes <out>/headers.inc, whose Content-Security-Policy allows the page's inline loader script
 #   and inline style by their sha256 and nothing else inline;
+# - names the commit it was built from in the X-Foliolum-Commit header: FOLIOLUM_COMMIT, or else
+#   this checkout's HEAD;
 # - copies the Dockerfile and site.conf beside them.
 #
 # The page holds exactly one inline <script> (trunk's loader) and one inline <style>. If that ever
@@ -20,6 +22,9 @@ ls "$src"/*.wasm >/dev/null 2>&1 || { echo "no .wasm in $src" >&2; exit 1; }
 # The editor fetches its fonts from fonts/ (apps/foliolum-web/src/fonts_web.rs); without them every
 # Publisher file would wait for fonts that never come.
 ls "$src"/fonts/*.ttf >/dev/null 2>&1 || { echo "no fonts/*.ttf in $src" >&2; exit 1; }
+
+commit="${FOLIOLUM_COMMIT:-$(git -C "$here" rev-parse HEAD)}"
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "not a commit sha: $commit" >&2; exit 1; }
 
 rm -rf "$out"
 mkdir -p "$out/html"
@@ -40,6 +45,7 @@ cat > "$out/headers.inc" <<EOF
 # Written by deploy/image/prepare.sh. nginx does not inherit add_header into a location that sets its
 # own, so every location includes this file again. Do not loosen the policy to make a change pass.
 add_header Content-Security-Policy "${csp}" always;
+add_header X-Foliolum-Commit "${commit}" always;
 add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 add_header X-Content-Type-Options "nosniff" always;
 add_header Referrer-Policy "strict-origin-when-cross-origin" always;

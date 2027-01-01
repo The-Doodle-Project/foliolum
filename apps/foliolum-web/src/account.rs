@@ -19,8 +19,19 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use serde::Deserialize;
 use serde_json::Value;
 
+mod dialog;
+mod people;
+mod templates;
+pub use dialog::Dialog;
+use dialog::{field, retry_loading};
+#[cfg(target_arch = "wasm32")]
+pub use people::InviteLink;
+pub use people::People;
+pub use templates::{SaveDialog, start_section};
+
 pub const AUTHORIZE: &str = "https://sso.claviger.app/oidc/authorize";
 pub const TOKEN: &str = "https://sso.claviger.app/oidc/oauth/token";
+pub const REVOKE: &str = "https://sso.claviger.app/oidc/revoke";
 /// Claviger's user collection for Foliolum, where "Create account" posts (sign-up is open).
 pub const SIGN_UP: &str = "https://sso.claviger.app/api/collections/foliolum_users/records";
 pub const CLIENT_ID: &str = "foliolum-app";
@@ -56,6 +67,15 @@ pub fn code_request(code: &str, verifier: &str) -> String {
         .append_pair("redirect_uri", REDIRECT)
         .append_pair("client_id", CLIENT_ID)
         .append_pair("code_verifier", verifier)
+        .finish()
+}
+
+/// The request that ends a refresh token at Claviger, when the person signs out.
+pub fn revoke_request(refresh_token: &str) -> String {
+    form_urlencoded::Serializer::new(String::new())
+        .append_pair("token", refresh_token)
+        .append_pair("token_type_hint", "refresh_token")
+        .append_pair("client_id", CLIENT_ID)
         .finish()
 }
 
@@ -104,6 +124,7 @@ pub fn read_tokens(status: u16, body: &str, old_refresh: &str) -> Result<Tokens,
         return Err(match v["error"].as_str() {
             Some("invalid_grant") => "Your sign-in has run out. Sign in again.".into(),
             _ if status == 0 => "Couldn't reach Claviger. Check the internet connection.".into(),
+            _ if status >= 500 || status == 429 => "Claviger isn't answering right now. Try again in a minute.".into(),
             _ => format!("Claviger didn't sign you in ({status})."),
         });
     }
@@ -113,11 +134,30 @@ pub fn read_tokens(status: u16, body: &str, old_refresh: &str) -> Result<Tokens,
     Ok(Tokens { id_token, expires, refresh_token })
 }
 
+/// Whether a failed renewal ends the sign-in: only when Claviger refused it. A server fault, a lost
+/// connection, a timeout or "too many requests" says nothing about the sign-in, so it is kept.
+pub fn renewal_refused(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 408 | 429)
+}
+
+/// Takes a new sign-in's tokens only if the ID token carries the `nonce` this sign-in sent, so an
+/// answer made for another sign-in is not used.
+pub fn check_nonce(t: Tokens, nonce: &str) -> Result<Tokens, String> {
+    if claims(&t.id_token).is_some_and(|c| c["nonce"].as_str() == Some(nonce)) {
+        return Ok(t);
+    }
+    Err("That sign-in reply wasn't for this window. Try signing in again.".into())
+}
+
+/// What a JWT says (unverified: the backend verifies).
+fn claims(jwt: &str) -> Option<Value> {
+    let payload = jwt.split('.').nth(1)?;
+    serde_json::from_slice(&crate::pkce::base64url_decode(payload)?).ok()
+}
+
 /// The `exp` of a JWT (unverified: the backend verifies; this only says when to renew).
 pub fn token_expiry(jwt: &str) -> Option<i64> {
-    let payload = jwt.split('.').nth(1)?;
-    let v: Value = serde_json::from_slice(&crate::pkce::base64url_decode(payload)?).ok()?;
-    v["exp"].as_i64()
+    claims(jwt)?["exp"].as_i64()
 }
 
 /// Whether to renew before using `t` at `now`: a minute's margin.
@@ -227,10 +267,24 @@ pub enum Want {
         password: String,
     },
     SignOut,
+    /// Ask again who this is, after it could not be loaded.
+    LoadMe,
     CreateParish(String),
     Invite(String),
     Leave(String),
+    /// Ask which parish an invite link joins, before joining it.
+    PreviewInvite(String),
     AcceptInvite(String),
+    /// A parish's members and invite links, for its admin.
+    LoadPeople(String),
+    RemoveMember {
+        parish: String,
+        sub: String,
+    },
+    RevokeInvite {
+        parish: String,
+        id: String,
+    },
     LoadTemplates,
     /// Save the open document to a parish under a name (the shell adds the bytes).
     SaveTemplate {
@@ -262,6 +316,18 @@ pub struct State {
     pub links: BTreeMap<String, String>,
     /// Each parish's templates, by parish id; `None` until loaded.
     pub templates: Option<BTreeMap<String, Vec<TemplateInfo>>>,
+    /// The templates are being fetched, so the lists may not be whole yet.
+    pub loading_templates: bool,
+    /// A template whose deletion waits for a yes: (id, name).
+    pub confirm_delete: Option<(String, String)>,
+    /// The invite waiting for a yes: (token, parish name).
+    pub join: Option<(String, String)>,
+    /// The members and links an admin is looking at.
+    pub people: Option<People>,
+    /// A member whose removal waits for a yes: (sub, name).
+    pub confirm_remove: Option<(String, String)>,
+    /// The parish last saved to, so the save dialog doesn't pick one by its name (#101).
+    pub last_parish: String,
     /// A template fetched to open: (name, base64 of the .designcraft file).
     pub opened: Option<(String, String)>,
     pub wants: Vec<Want>,
@@ -272,6 +338,16 @@ pub struct State {
 impl State {
     pub fn signed_in(&self) -> bool {
         self.tokens.is_some()
+    }
+
+    /// Takes a renewal's tokens only while the token that was sent is still the sign-in: the person
+    /// may have signed out, or in again, while Claviger answered.
+    pub fn renewed(&mut self, sent: &str, new: Tokens) -> bool {
+        let current = self.tokens.as_ref().is_some_and(|t| t.refresh_token == sent);
+        if current {
+            self.tokens = Some(new);
+        }
+        current
     }
 
     pub fn want(&mut self, w: Want) {
@@ -289,299 +365,6 @@ impl State {
 pub fn state() -> MutexGuard<'static, State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
     S.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The account dialog's own fields (what is being typed).
-#[derive(Default)]
-pub struct Dialog {
-    creating: bool,
-    email: String,
-    password: String,
-    again: String,
-    parish: String,
-    local: String,
-}
-
-fn field(ui: &mut egui::Ui, label: &str, text: &mut String, password: bool) {
-    ui.horizontal(|ui| {
-        let l = ui.add_sized([130.0, 20.0], egui::Label::new(label));
-        ui.add(egui::TextEdit::singleline(text).password(password).desired_width(240.0).min_size(egui::vec2(240.0, 0.0))).labelled_by(l.id);
-    });
-}
-
-impl Dialog {
-    /// Draws "Your account and parish" while [`State::open`].
-    pub fn show(&mut self, ctx: &egui::Context) {
-        let mut st = state();
-        if !st.open {
-            return;
-        }
-        let mut open = true;
-        let at = ctx.content_rect().center_top() + egui::vec2(0.0, 140.0);
-        egui::Window::new("Your account and parish")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(440.0)
-            .pivot(egui::Align2::CENTER_TOP)
-            .default_pos(at)
-            .show(ctx, |ui| {
-                if st.signed_in() {
-                    self.signed_in(ui, &mut st);
-                } else {
-                    self.signed_out(ui, &mut st);
-                }
-                if let Some(b) = &st.busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(b.as_str());
-                    });
-                }
-                for m in [&st.message, &self.local] {
-                    if !m.is_empty() {
-                        ui.label(egui::RichText::new(m.as_str()).small());
-                    }
-                }
-            });
-        st.open = open;
-    }
-
-    fn signed_out(&mut self, ui: &mut egui::Ui, st: &mut State) {
-        ui.label("Sign in to share templates with your parish and to proofread with AI. Foliolum works without an account too.");
-        if st.invite.is_some() {
-            ui.label(egui::RichText::new("You've been invited to a parish. Sign in or create an account to join it.").strong());
-        }
-        ui.add_space(6.0);
-        if let Some(id) = st.waiting {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Finish signing in in the Claviger window…");
-                if ui.small_button("Cancel").clicked() && st.waiting == Some(id) {
-                    st.waiting = None;
-                }
-            });
-            return;
-        }
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.creating, false, "I have an account");
-            ui.selectable_value(&mut self.creating, true, "Create an account");
-        });
-        ui.separator();
-        if !self.creating {
-            if ui.button("Sign in with Claviger").clicked() {
-                st.message.clear();
-                st.want(Want::SignIn);
-            }
-            ui.label(egui::RichText::new("Opens Claviger, our sign-in service, in a small window.").small());
-            return;
-        }
-        field(ui, "Email", &mut self.email, false);
-        field(ui, "Password", &mut self.password, true);
-        field(ui, "Password again", &mut self.again, true);
-        ui.label(
-            egui::RichText::new(format!(
-                "At least {MIN_PASSWORD} characters. After the account is made, Claviger asks for this password once more to sign you in."
-            ))
-            .small(),
-        );
-        if ui.add_enabled(st.busy.is_none(), egui::Button::new("Create account")).clicked() {
-            match check_sign_up(&self.email, &self.password, &self.again) {
-                Ok(()) => {
-                    self.local.clear();
-                    st.message.clear();
-                    st.want(Want::SignUp { email: self.email.trim().to_string(), password: std::mem::take(&mut self.password) });
-                    self.again.clear();
-                }
-                Err(why) => self.local = why,
-            }
-        }
-    }
-
-    fn signed_in(&mut self, ui: &mut egui::Ui, st: &mut State) {
-        let (name, email) = st.me.as_ref().map(|m| (m.name.clone(), m.email.clone())).unwrap_or_default();
-        if crate::names::account_header(ui, &name, &email) {
-            st.want(Want::SignOut);
-        }
-        ui.separator();
-        let parishes = st.parishes().to_vec();
-        if parishes.is_empty() {
-            ui.label("You're not in a parish yet. Start one for your parish office, or ask its admin for an invite link.");
-        }
-        for p in &parishes {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&p.name).strong());
-                ui.label(egui::RichText::new(if p.is_admin() { "admin" } else { "member" }).small());
-                if p.is_admin() && ui.small_button("Invite people").clicked() {
-                    st.want(Want::Invite(p.id.clone()));
-                }
-                if ui.small_button("Leave").clicked() {
-                    st.want(Want::Leave(p.id.clone()));
-                }
-            });
-            if let Some(link) = st.links.get(&p.id).cloned() {
-                ui.horizontal(|ui| {
-                    let mut shown = link.clone();
-                    ui.add(egui::TextEdit::singleline(&mut shown).desired_width(300.0).min_size(egui::vec2(300.0, 0.0)))
-                        .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::TextInput, true, "Invite link"));
-                    if ui.small_button("Copy").clicked() {
-                        ui.ctx().copy_text(link.clone());
-                    }
-                });
-                ui.label(egui::RichText::new("Send this link to the people who should join. It works for 14 days, for up to 25 people.").small());
-            }
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let l = ui.label("Start a parish");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.parish)
-                    .hint_text("St Brigid's, Riverside")
-                    .desired_width(220.0)
-                    .min_size(egui::vec2(220.0, 0.0)),
-            )
-            .labelled_by(l.id);
-            if ui.add_enabled(!self.parish.trim().is_empty() && st.busy.is_none(), egui::Button::new("Start")).clicked() {
-                st.want(Want::CreateParish(std::mem::take(&mut self.parish).trim().to_string()));
-            }
-        });
-    }
-}
-
-/// "Save as parish template": which parish and what name.
-#[derive(Default)]
-pub struct SaveDialog {
-    pub open: bool,
-    parish: String,
-    name: String,
-}
-
-impl SaveDialog {
-    pub fn open_for(&mut self, title: &str) {
-        self.open = true;
-        self.name = title.trim_end_matches(".pub").trim_end_matches(".designcraft").to_string();
-    }
-
-    /// Draws the dialog; returns (parish id, name) when the person presses Save.
-    pub fn show(&mut self, ctx: &egui::Context) -> Option<(String, String)> {
-        if !self.open {
-            return None;
-        }
-        let mut st = state();
-        let mut open = true;
-        let mut out = None;
-        egui::Window::new("Share with your parish")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .pivot(egui::Align2::CENTER_TOP)
-            .default_pos(ctx.content_rect().center_top() + egui::vec2(0.0, 140.0))
-            .show(ctx, |ui| {
-                if !st.signed_in() {
-                    ui.label("Sign in first: parish templates are shared through your parish.");
-                    if ui.button("Sign in…").clicked() {
-                        st.open = true;
-                    }
-                    return;
-                }
-                let parishes = st.parishes().to_vec();
-                if parishes.is_empty() {
-                    ui.label("Start or join a parish first.");
-                    if ui.button("Your parish…").clicked() {
-                        st.open = true;
-                    }
-                    return;
-                }
-                if !parishes.iter().any(|p| p.id == self.parish) {
-                    self.parish = parishes[0].id.clone();
-                }
-                ui.label("Everyone in the parish can open it from the start screen. Saving again under the same name replaces it.");
-                ui.add_space(4.0);
-                if parishes.len() > 1 {
-                    ui.horizontal(|ui| {
-                        ui.label("Parish");
-                        let current = parishes.iter().find(|p| p.id == self.parish).map(|p| p.name.clone()).unwrap_or_default();
-                        egui::ComboBox::from_id_salt("template_parish").selected_text(current).show_ui(ui, |ui| {
-                            for p in &parishes {
-                                ui.selectable_value(&mut self.parish, p.id.clone(), &p.name);
-                            }
-                        });
-                    });
-                }
-                field(ui, "Template name", &mut self.name, false);
-                if ui.add_enabled(!self.name.trim().is_empty() && st.busy.is_none(), egui::Button::new("Save to the parish")).clicked() {
-                    out = Some((self.parish.clone(), self.name.trim().to_string()));
-                }
-                if let Some(b) = &st.busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(b.as_str());
-                    });
-                }
-                if !st.message.is_empty() {
-                    ui.label(egui::RichText::new(st.message.as_str()).small());
-                }
-            });
-        self.open = open;
-        out
-    }
-}
-
-/// The start screen's parish section: sign in, or the parish's shared templates.
-pub fn start_section(ui: &mut egui::Ui) {
-    let mut st = state();
-    let t = designcraft_ui_egui::theme::Tokens::get(ui.ctx());
-    ui.add_space(16.0);
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Your parish's templates").size(15.0).strong().color(t.text_strong));
-        let label = if st.signed_in() { "Your parish…" } else { "Sign in…" };
-        if ui.small_button(label).clicked() {
-            st.open = true;
-        }
-    });
-    if !st.signed_in() {
-        ui.label(egui::RichText::new("Sign in to open the templates your parish shares.").small());
-        return;
-    }
-    let parishes = st.parishes().to_vec();
-    if parishes.is_empty() {
-        ui.label(egui::RichText::new("Start or join a parish to share templates.").small());
-        return;
-    }
-    let Some(all) = st.templates.clone() else {
-        st.want(Want::LoadTemplates);
-        ui.spinner();
-        return;
-    };
-    let mut any = false;
-    for p in &parishes {
-        let list = all.get(&p.id).cloned().unwrap_or_default();
-        if list.is_empty() {
-            continue;
-        }
-        any = true;
-        if parishes.len() > 1 {
-            ui.label(egui::RichText::new(&p.name).strong());
-        }
-        ui.horizontal_wrapped(|ui| {
-            for t in &list {
-                let by = crate::names::saved_by_line(&t.saved_by);
-                let r = ui.button(&t.name).on_hover_text(by);
-                if r.clicked() {
-                    st.want(Want::OpenTemplate { id: t.id.clone(), name: t.name.clone() });
-                }
-                if (p.is_admin() || t.mine) && ui.small_button("Delete").on_hover_text(format!("Delete {}", t.name)).clicked() {
-                    st.want(Want::DeleteTemplate(t.id.clone()));
-                }
-            }
-        });
-    }
-    if !any {
-        ui.label(egui::RichText::new("No shared templates yet. Open a document and choose File > Share with parish.").small());
-    }
-    if ui.small_button("Refresh").clicked() {
-        st.want(Want::LoadTemplates);
-    }
 }
 
 #[cfg(test)]
@@ -603,9 +386,24 @@ mod tests {
             "grant_type=authorization_code&code=c1&redirect_uri=https%3A%2F%2Fapp.foliolum.app%2Fauth%2Fcallback&client_id=foliolum-app&code_verifier=v1"
         );
         assert_eq!(refresh_request("r+1"), "grant_type=refresh_token&refresh_token=r%2B1&client_id=foliolum-app");
+        assert_eq!(revoke_request("r+1"), "token=r%2B1&token_type_hint=refresh_token&client_id=foliolum-app");
         assert_eq!(read_callback("?code=c&state=s", "s"), Ok("c".into()));
         assert!(read_callback("?code=c&state=x", "s").is_err());
         assert!(read_callback("?error=access_denied&state=s", "s").unwrap_err().contains("cancelled"));
+    }
+
+    #[test]
+    fn a_renewal_that_answers_after_sign_out_is_not_kept() {
+        let tokens = |r: &str| Tokens { id_token: "i".into(), expires: 0, refresh_token: r.into() };
+        let mut st = State { tokens: Some(tokens("r1")), ..Default::default() };
+        assert!(st.renewed("r1", tokens("r2")), "the sign-in that asked takes the answer");
+        assert_eq!(st.tokens.as_ref().map(|t| t.refresh_token.as_str()), Some("r2"));
+        st.tokens = None;
+        assert!(!st.renewed("r2", tokens("r3")));
+        assert!(st.tokens.is_none(), "signed out stays signed out");
+        st.tokens = Some(tokens("other"));
+        assert!(!st.renewed("r2", tokens("r3")));
+        assert_eq!(st.tokens.unwrap().refresh_token, "other");
     }
 
     #[test]
@@ -619,6 +417,28 @@ mod tests {
         assert!(!needs_refresh(&t, 900));
         assert!(needs_refresh(&t, 950));
         assert_eq!(token_expiry("not-a-jwt"), None);
+    }
+
+    #[test]
+    fn the_id_token_must_carry_the_nonce_that_was_sent() {
+        let with =
+            |claims: &str| Tokens { id_token: format!("h.{}.sig", crate::pkce::base64url(claims.as_bytes())), expires: 1, refresh_token: "r".into() };
+        let ours = with(r#"{"nonce":"n1"}"#);
+        assert_eq!(check_nonce(ours.clone(), "n1"), Ok(ours));
+        for other in [r#"{"nonce":"n2"}"#, r#"{"nonce":""}"#, r#"{"sub":"a"}"#, r#"{"nonce":1}"#] {
+            assert!(check_nonce(with(other), "n1").is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn only_a_refusal_ends_the_sign_in() {
+        for refused in [400, 401, 403] {
+            assert!(renewal_refused(refused), "{refused}");
+        }
+        for passing in [0, 200, 302, 408, 429, 500, 502, 503, 504] {
+            assert!(!renewal_refused(passing), "{passing}");
+        }
+        assert!(read_tokens(503, "", "r").unwrap_err().contains("Try again"));
     }
 
     #[test]

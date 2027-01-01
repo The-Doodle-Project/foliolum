@@ -48,6 +48,7 @@ shards = 3
 weekly = true
 mutate = [
   "services/foliolum-api/src/lib.rs",
+  "services/foliolum-api/src/members.rs",
   "services/foliolum-api/src/measures.rs",
   "services/foliolum-api/src/store.rs",
   "services/foliolum-api/src/proofread.rs",
@@ -97,9 +98,19 @@ shards = 2
 weekly = false
 mutate = ["crates/foliolum-shell/src/**", "crates/foliolum-fonts/src/**"]
 
-[[pending]]
-file = "services/foliolum-api/src/pg.rs"
-reason = "Its tests need a real Postgres (FOLIOLUM_TEST_OWNER_URL) and skip without one, so every mutant would survive. Move it to a tier once a job with a database runs it."
+# Its tests need a real Postgres (FOLIOLUM_TEST_OWNER_URL). The mutation jobs have none yet, so most of its
+# mutants survive there: keep it unmeasured (report only) until a job with a database has run it.
+[[tier]]
+n = 6
+name = "api Postgres store"
+floor = 85
+measured = false
+workspace = "services/foliolum-api"
+packages = ["foliolum-api"]
+test_packages = ["foliolum-api"]
+shards = 1
+weekly = false
+mutate = ["services/foliolum-api/src/pg.rs"]
 
 [[pending]]
 file = "services/foliolum-api/src/main.rs"

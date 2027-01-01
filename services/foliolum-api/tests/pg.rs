@@ -1,14 +1,29 @@
 //! The Postgres store against a real database made by deploy/doodlessd/db-init/01-roles.sh.
-//! Skipped unless FOLIOLUM_TEST_OWNER_URL and FOLIOLUM_TEST_APP_URL are set (see README.md).
+//! Without FOLIOLUM_TEST_OWNER_URL and FOLIOLUM_TEST_APP_URL (see README.md) the database tests skip, or fail
+//! when CI is set (common/db.rs).
 //! With FOLIOLUM_TEST_ADMIN_URL (a superuser, as CI's Postgres service) the test makes the two roles
 //! itself, with the grants of db-init/01-roles.sh (not its connection limits), so no psql is needed. The admin URL must
 //! name the same database as the owner URL. The foliolum-api coverage floor assumes this test ran, so a coverage run
 //! without the three URLs measures lower and a ratchet must only be taken from CI.
 mod common;
 
-use common::db::{set_up, urls};
+use common::db::{database, set_up, urls};
+use foliolum_api::limits::TEMPLATES_PER_PARISH;
 use foliolum_api::pg::{Pg, migrate};
-use foliolum_api::store::{Guarded, InviteError, Role, Store};
+use foliolum_api::store::{Guarded, InviteError, Membership, Role, Saved, Store};
+
+#[test]
+fn in_ci_a_missing_database_is_a_failure_and_not_a_skip() {
+    let url = || Some("postgres://x".to_string());
+    for (owner, app) in [(None, None), (url(), None), (None, url())] {
+        assert!(database(owner.clone(), app.clone(), Some("true"), false).is_err());
+        assert_eq!(database(owner.clone(), app.clone(), Some("true"), true), Ok(None), "a job that says it has none");
+        for ci in [None, Some(""), Some("false"), Some("0")] {
+            assert_eq!(database(owner.clone(), app.clone(), ci, false), Ok(None), "{ci:?}");
+        }
+    }
+    assert!(database(url(), url(), Some("true"), false).unwrap().is_some());
+}
 
 #[tokio::test]
 async fn the_postgres_store_keeps_parishes_and_templates() {
@@ -46,16 +61,18 @@ async fn the_postgres_store_keeps_parishes_and_templates() {
     assert!(matches!(s.accept_invite(h7, &a, now).await, Err(InviteError::Gone)), "used up");
     assert_eq!(s.memberships(&b).await.unwrap()[0].name, "St Brigid's");
 
-    let id = s.put_template(p.id, &b, "Bulletin", b"one", now, true).await.unwrap().unwrap();
-    assert_eq!(s.put_template(p.id, &a, "Bulletin", b"two!", now + 5, true).await.unwrap().unwrap(), id, "same name replaces");
-    assert_eq!(s.put_template(p.id, "someone-else", "Bulletin", b"no", now + 6, false).await.unwrap(), None, "not theirs");
+    let id = s.put_template(p.id, &b, "Bulletin", b"one", now, true).await.unwrap().id().unwrap();
+    assert_eq!(s.put_template(p.id, &a, "Bulletin", b"two!", now + 5, true).await.unwrap().id().unwrap(), id, "same name replaces");
+    assert_eq!(s.put_template(p.id, "someone-else", "Bulletin", b"no", now + 6, false).await.unwrap(), Saved::NotTheirs, "not theirs");
     let list = s.templates(p.id).await.unwrap();
     assert_eq!(list[0].saved_by_sub, a);
     assert_eq!((list.len(), list[0].saved_by.as_str(), list[0].size, list[0].updated), (1, "Ann B", 4, now + 5));
     let t = s.template(id).await.unwrap().unwrap();
     assert_eq!((t.parish, t.document.as_slice(), t.saved_by_sub.as_str()), (p.id, b"two!".as_slice(), a.as_str()));
-    s.delete_template(id).await.unwrap();
+    assert!(!s.delete_template(id, &b, false).await.unwrap(), "not the last to save it");
+    assert!(s.delete_template(id, &a, false).await.unwrap());
     assert!(s.template(id).await.unwrap().is_none());
+    assert!(!s.delete_template(id, &a, true).await.unwrap(), "already gone");
     s.leave(&b, p.id).await.unwrap();
     assert!(s.memberships(&b).await.unwrap().is_empty());
 
@@ -94,7 +111,7 @@ async fn migration_0002_blanks_an_email_stored_as_a_name() {
     let sub = format!("m-{}", uuid::Uuid::new_v4().simple());
     s.upsert_user(&sub, "m@example.org", "m@example.org").await.unwrap();
     let p = s.create_parish(&sub, "St Brigid's").await.unwrap();
-    s.put_template(p.id, &sub, "Bulletin", b"one", 1_900_000_000, true).await.unwrap().unwrap();
+    s.put_template(p.id, &sub, "Bulletin", b"one", 1_900_000_000, true).await.unwrap().id().unwrap();
     let (client, conn) = tokio_postgres::connect(&owner, tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(conn);
     client.batch_execute(include_str!("../migrations/0002_no_email_as_name.sql")).await.unwrap();
@@ -212,12 +229,16 @@ async fn a_refused_write_says_why_without_the_row_and_leaves_nothing() {
     let stranger = format!("stranger-{}", uuid::Uuid::new_v4().simple());
 
     let long = "Private".repeat(30);
-    let e = s.create_parish(&a, &long).await.unwrap_err();
+    let failed = |r: Result<Membership, Guarded>| match r {
+        Err(Guarded::Store(e)) => e,
+        other => panic!("not a store failure: {other:?}"),
+    };
+    let e = failed(s.create_parish(&a, &long).await);
     assert!(e.starts_with("23514: "), "a check violation: {e}");
     assert!(!e.contains("Private"), "{e}");
     assert_eq!(s.parishes_created(&a).await.unwrap(), 1);
 
-    let e = s.create_parish(&stranger, "St Brigid's").await.unwrap_err();
+    let e = failed(s.create_parish(&stranger, "St Brigid's").await);
     assert!(e.starts_with("23503: ") && !e.contains(&stranger), "a foreign key violation: {e}");
     assert_eq!(s.parishes_created(&stranger).await.unwrap(), 0);
     let e = s.put_template(p, &stranger, "Bulletin", b"x", 1, true).await.unwrap_err();
@@ -231,4 +252,124 @@ async fn a_refused_write_says_why_without_the_row_and_leaves_nothing() {
     assert!(matches!(&e, Err(InviteError::Store(m)) if m.starts_with("23503: ")), "{e:?}");
     let (b, _) = founder(&s, "b").await;
     assert_eq!(s.accept_invite(hash, &b, 1_000).await.unwrap().role, Role::Member);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saves_arriving_together_cannot_pass_the_template_limit() {
+    let Some((owner, app_url)) = urls() else {
+        eprintln!("skipped: no FOLIOLUM_TEST_OWNER_URL / FOLIOLUM_TEST_APP_URL");
+        return;
+    };
+    set_up(&owner, &app_url).await;
+    let s = std::sync::Arc::new(Pg::new(app_url.parse().unwrap()).unwrap());
+    let (a, p) = founder(&s, "a").await;
+    for i in 0..TEMPLATES_PER_PARISH - 1 {
+        s.put_template(p, &a, &format!("t{i}"), b"x", 1, true).await.unwrap().id().unwrap();
+    }
+    let tries: Vec<_> = (0..6)
+        .map(|i| {
+            let (s, a) = (s.clone(), a.clone());
+            tokio::spawn(async move { s.put_template(p, &a, &format!("new{i}"), b"x", 1, true).await.unwrap() })
+        })
+        .collect();
+    let (mut saved, mut full) = (0, 0);
+    for t in tries {
+        match t.await.unwrap() {
+            Saved::As(_) => saved += 1,
+            Saved::Full => full += 1,
+            Saved::NotTheirs | Saved::OverQuota => panic!("every name is new and small"),
+        }
+    }
+    assert_eq!((saved, full), (1, 5));
+    assert_eq!(s.templates(p).await.unwrap().len(), TEMPLATES_PER_PARISH);
+    // A full parish can still replace what it has.
+    assert!(matches!(s.put_template(p, &a, "t0", b"y", 2, true).await.unwrap(), Saved::As(_)));
+}
+
+#[tokio::test]
+async fn people_and_invite_links_are_managed_and_the_limits_hold_in_the_database() {
+    let Some((owner, app_url)) = urls() else { return };
+    set_up(&owner, &app_url).await;
+    let s = std::sync::Arc::new(Pg::new(app_url.parse().unwrap()).unwrap());
+    let (admin, p) = founder(&s, "a").await;
+    let bob = format!("bob-{}", uuid::Uuid::new_v4().simple());
+    s.upsert_user(&bob, "bob@example.org", "Bob").await.unwrap();
+    let now = 1_000_000_000;
+    let hash = new_hash();
+    s.create_invite(p, &admin, hash, now + 100, 3).await.unwrap();
+    assert_eq!(s.invite_parish(hash, now).await.unwrap().as_deref(), Some("St Brigid's"));
+    assert_eq!(s.invite_parish(hash, now + 100).await.unwrap(), None, "expired");
+    s.accept_invite(hash, &bob, now).await.unwrap();
+    let people = s.members(p).await.unwrap();
+    assert_eq!(people.iter().map(|m| (m.sub.as_str(), m.role)).collect::<Vec<_>>(), [(admin.as_str(), Role::Admin), (bob.as_str(), Role::Member)]);
+    let links = s.invites(p, now).await.unwrap();
+    assert_eq!(links.iter().map(|i| (i.hash.clone(), i.expires, i.uses_left)).collect::<Vec<_>>(), [(hash.to_vec(), now + 100, 2)]);
+
+    assert!(matches!(s.remove_member(&bob, p, &admin).await, Err(Guarded::Refused)), "a member removes nobody");
+    assert!(matches!(s.remove_member(&admin, p, &admin).await, Err(Guarded::Refused)), "an admin is not removed");
+    s.remove_member(&admin, p, &bob).await.unwrap();
+    assert_eq!(s.role(&bob, p).await.unwrap(), None);
+    assert!(s.invites(p, now).await.unwrap().is_empty(), "removing someone ends the links");
+
+    let other = new_hash();
+    s.create_invite(p, &admin, other, now + 100, 3).await.unwrap();
+    assert!(!s.revoke_invite(uuid::Uuid::new_v4(), &other).await.unwrap(), "not that parish's");
+    assert!(s.revoke_invite(p, &other).await.unwrap());
+    assert!(!s.revoke_invite(p, &other).await.unwrap());
+
+    // Parishes per person, when the requests arrive at once.
+    let tries: Vec<_> = (0..8)
+        .map(|_| {
+            let (s, admin) = (s.clone(), admin.clone());
+            tokio::spawn(async move { s.create_parish(&admin, "More").await })
+        })
+        .collect();
+    let mut started = Vec::new();
+    for t in tries {
+        started.push(t.await.unwrap());
+    }
+    assert_eq!(started.iter().filter(|r| r.is_ok()).count(), 4, "one was started already");
+    assert!(started.iter().all(|r| matches!(r, Ok(_) | Err(Guarded::Refused))));
+}
+
+#[tokio::test]
+async fn one_accounts_templates_have_a_quota_across_parishes() {
+    let Some((owner, app_url)) = urls() else { return };
+    set_up(&owner, &app_url).await;
+    let s = std::sync::Arc::new(Pg::new(app_url.parse().unwrap()).unwrap());
+    let (a, p) = founder(&s, "a").await;
+    let q = s.create_parish(&a, "Second").await.unwrap().id;
+    let big = vec![0u8; 8 * 1024 * 1024];
+    for i in 0..25 {
+        let saved = s.put_template(if i % 2 == 0 { p } else { q }, &a, &format!("t{i}"), &big, 1, true).await.unwrap();
+        assert!(matches!(saved, Saved::As(_)), "{i}: {saved:?}");
+    }
+    assert_eq!(s.put_template(q, &a, "one more", &big, 2, true).await.unwrap(), Saved::OverQuota);
+    assert!(s.templates(q).await.unwrap().iter().all(|t| t.name != "one more"));
+    assert!(matches!(s.put_template(p, &a, "t0", &big, 3, true).await.unwrap(), Saved::As(_)), "replacing is not adding");
+}
+
+/// Someone being removed who opens their link at the same moment must still end up outside, and
+/// neither request may fail on the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_and_a_rejoin_at_once_leave_the_person_outside() {
+    let Some((owner, app_url)) = urls() else { return };
+    set_up(&owner, &app_url).await;
+    let s = std::sync::Arc::new(Pg::new(app_url.parse().unwrap()).unwrap());
+    let (admin, p) = founder(&s, "a").await;
+    for round in 0..60 {
+        let bob = format!("bob{round}-{}", uuid::Uuid::new_v4().simple());
+        s.upsert_user(&bob, "", "Bob").await.unwrap();
+        let hash = new_hash();
+        s.create_invite(p, &admin, hash, 2_000_000_000, 5).await.unwrap();
+        s.accept_invite(hash, &bob, 1_000_000_000).await.unwrap();
+        let (s1, b1) = (s.clone(), bob.clone());
+        let rejoin = tokio::spawn(async move { s1.accept_invite(hash, &b1, 1_000_000_000).await });
+        let (s2, a2, b2) = (s.clone(), admin.clone(), bob.clone());
+        let remove = tokio::spawn(async move { s2.remove_member(&a2, p, &b2).await });
+        let (rejoin, remove) = (rejoin.await.unwrap(), remove.await.unwrap());
+        assert!(remove.is_ok(), "round {round}: {remove:?}");
+        assert!(!matches!(rejoin, Err(InviteError::Store(_))), "round {round}: {rejoin:?}");
+        assert_eq!(s.role(&bob, p).await.unwrap(), None, "round {round}");
+    }
 }

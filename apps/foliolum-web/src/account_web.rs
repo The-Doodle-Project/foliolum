@@ -6,10 +6,15 @@ use wasm_bindgen::JsCast as _;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 
-use crate::account::{self, Me, State, TemplateInfo, Tokens, Want, state};
+use crate::account::{self, Me, TemplateInfo, Tokens, Want, state};
 use crate::pkce::{base64url, challenge};
 
+mod people;
+use people::{end_something, load_people, preview_invite, sign_out};
+
 const STORE_KEY: &str = "foliolum.session";
+/// The parish last saved to.
+const PARISH_KEY: &str = "foliolum.parish";
 
 fn js(e: JsValue) -> String {
     format!("{e:?}")
@@ -75,6 +80,7 @@ pub struct Pending {
     id: u32,
     verifier: String,
     state: String,
+    nonce: String,
     reply: js_sys::Promise,
     channel: web_sys::BroadcastChannel,
 }
@@ -93,7 +99,7 @@ pub fn begin_sign_in(id: u32) -> Result<Pending, String> {
     });
     let url = account::authorize_url(&challenge(&verifier), &st, &nonce);
     match window.open_with_url_and_target_and_features(&url, "foliolum_auth", "popup,width=480,height=720") {
-        Ok(Some(_)) => Ok(Pending { id, verifier, state: st, reply, channel }),
+        Ok(Some(_)) => Ok(Pending { id, verifier, state: st, nonce, reply, channel }),
         _ => {
             channel.close();
             Err("The browser blocked the Claviger window. Allow pop-ups for app.foliolum.app, then try again.".into())
@@ -113,7 +119,7 @@ pub async fn finish_sign_in(p: Pending, ctx: egui::Context) {
         let code = account::read_callback(&query, &p.state)?;
         let (status, body) =
             fetch("POST", account::TOKEN, Some("application/x-www-form-urlencoded"), Some(account::code_request(&code, &p.verifier)), None).await;
-        account::read_tokens(status, &body, "")
+        account::check_nonce(account::read_tokens(status, &body, "")?, &p.nonce)
     }
     .await;
     {
@@ -131,7 +137,8 @@ pub async fn finish_sign_in(p: Pending, ctx: egui::Context) {
     load_me(&ctx).await;
 }
 
-/// Renews the sign-in when its ID token is about to run out. On failure the person is signed out.
+/// Renews the sign-in when its ID token is about to run out. The person is signed out only when
+/// Claviger refuses the renewal; after any other failure the next call tries again.
 async fn fresh_token() -> Result<String, String> {
     let t = state().tokens.clone().ok_or("Sign in first.")?;
     if !account::needs_refresh(&t, now()) {
@@ -141,14 +148,18 @@ async fn fresh_token() -> Result<String, String> {
         fetch("POST", account::TOKEN, Some("application/x-www-form-urlencoded"), Some(account::refresh_request(&t.refresh_token)), None).await;
     match account::read_tokens(status, &body, &t.refresh_token) {
         Ok(new) => {
+            let kept = state().renewed(&t.refresh_token, new.clone());
+            if !kept {
+                // Signed out while Claviger answered: end the token it just made, too.
+                people::revoke(new.refresh_token);
+                return Err("Sign in first.".into());
+            }
             remember(Some(&new));
-            let id = new.id_token.clone();
-            state().tokens = Some(new);
-            Ok(id)
+            Ok(new.id_token)
         }
         Err(e) => {
-            if status != 0 {
-                // Claviger refused the renewal: the sign-in is over.
+            if account::renewal_refused(status) {
+                // The sign-in is over.
                 remember(None);
                 let mut st = state();
                 st.tokens = None;
@@ -188,8 +199,8 @@ async fn load_me(ctx: &egui::Context) {
                 let mut st = state();
                 st.me = Some(me);
                 st.templates = None;
-                if let Some(invite) = st.invite.take() {
-                    st.want(Want::AcceptInvite(invite));
+                if let Some(invite) = st.invite.clone() {
+                    st.want(Want::PreviewInvite(invite));
                 }
             }
             Err(e) => state().message = format!("Foliolum's server sent something unexpected: {e}"),
@@ -201,6 +212,7 @@ async fn load_me(ctx: &egui::Context) {
 
 /// At start: the invite in the address, and the sign-in kept from last time.
 pub fn start(ctx: &egui::Context, query: &str) {
+    state().last_parish = storage().and_then(|s| s.get_item(PARISH_KEY).ok().flatten()).unwrap_or_default();
     let hash = web_sys::window().and_then(|w| w.location().hash().ok()).unwrap_or_default();
     if let Some(invite) = account::invite_in(&hash).or_else(|| account::invite_in(query)) {
         let mut st = state();
@@ -252,13 +264,8 @@ pub fn run(want: Want, ctx: &egui::Context, document: Option<String>) {
                 Err(e) => state().message = e,
             }
         }
-        Want::SignOut => {
-            remember(None);
-            let mut st = state();
-            let open = st.open;
-            *st = State { open, ..State::default() };
-            st.message = "Signed out.".into();
-        }
+        Want::SignOut => sign_out(),
+        Want::LoadMe => wasm_bindgen_futures::spawn_local(async move { load_me(&ctx).await }),
         Want::SignUp { email, password } => {
             busy("Making your account…");
             wasm_bindgen_futures::spawn_local(async move {
@@ -305,6 +312,13 @@ pub fn run(want: Want, ctx: &egui::Context, document: Option<String>) {
                 load_me(&ctx).await;
             });
         }
+        Want::PreviewInvite(token) => preview_invite(token, ctx),
+        Want::LoadPeople(parish) => wasm_bindgen_futures::spawn_local(async move { load_people(parish, &ctx).await }),
+        Want::RemoveMember { parish, sub } => {
+            let sub = js_sys::encode_uri_component(&sub).as_string().unwrap_or_default();
+            end_something(format!("parishes/{parish}/members/{sub}"), "Removing…", parish, ctx);
+        }
+        Want::RevokeInvite { parish, id } => end_something(format!("parishes/{parish}/invites/{id}"), "Revoking the link…", parish, ctx),
         Want::AcceptInvite(token) => {
             busy("Joining the parish…");
             wasm_bindgen_futures::spawn_local(async move {
@@ -317,7 +331,11 @@ pub fn run(want: Want, ctx: &egui::Context, document: Option<String>) {
         }
         Want::LoadTemplates => {
             // An empty map at once, so the start screen doesn't ask again every frame.
-            state().templates = Some(Default::default());
+            {
+                let mut st = state();
+                st.templates = Some(Default::default());
+                st.loading_templates = true;
+            }
             wasm_bindgen_futures::spawn_local(async move {
                 let parishes = state().parishes().to_vec();
                 let mut all = std::collections::BTreeMap::new();
@@ -330,7 +348,11 @@ pub fn run(want: Want, ctx: &egui::Context, document: Option<String>) {
                         Err(e) => state().message = e,
                     }
                 }
-                state().templates = Some(all);
+                {
+                    let mut st = state();
+                    st.templates = Some(all);
+                    st.loading_templates = false;
+                }
                 ctx.request_repaint();
             });
         }
@@ -339,6 +361,10 @@ pub fn run(want: Want, ctx: &egui::Context, document: Option<String>) {
                 state().message = "Open the document to share first.".into();
                 return;
             };
+            if let Some(s) = storage() {
+                let _ = s.set_item(PARISH_KEY, &parish);
+            }
+            state().last_parish = parish.clone();
             busy("Saving to the parish…");
             wasm_bindgen_futures::spawn_local(async move {
                 let r = api("POST", &format!("parishes/{parish}/templates"), Some(json!({"name": name, "document": document}))).await.map(|_| {
@@ -417,8 +443,10 @@ pub fn proofread(
         // One part after another; each part's offsets move to where the part starts.
         let mut found = Vec::new();
         let mut failed = None;
+        let mut more = false;
         for (i, (start, part)) in parts.iter().enumerate() {
             let r = check(part).await.and_then(|v| {
+                more |= v["more"] == true;
                 serde_json::from_value::<Vec<crate::proofread::Suggestion>>(v["suggestions"].clone())
                     .map_err(|e| format!("Foliolum's server sent something unexpected: {e}"))
             });
@@ -436,12 +464,11 @@ pub fn proofread(
         let r = match failed {
             // Nothing checked: the error alone.
             Some((0, e)) => Err(e),
-            Some((i, e)) => {
+            unchecked => {
                 let mut proof = crate::proofread::Proof::new(story, text, found);
-                proof.note = format!("Checked {i} of {total} parts; the rest wasn't checked. {e}");
+                proof.note = crate::proofread::note(unchecked.as_ref().map(|(i, e)| (*i, total, e.as_str())), more);
                 Ok(proof)
             }
-            None => Ok(crate::proofread::Proof::new(story, text, found)),
         };
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         ctx.request_repaint();

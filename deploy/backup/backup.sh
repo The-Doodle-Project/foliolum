@@ -5,6 +5,7 @@
 #
 # Settings: backup.env (RESTIC_REPOSITORY, RESTIC_PASSWORD, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
 # BACKUP_AT, OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_AUTH_HEADER), from OpenBao secret/apps/foliolum-backup.
+# RESTIC_INIT=1 only for the first backup to a new repository.
 set -eu
 
 : "${RESTIC_REPOSITORY:?}" "${RESTIC_PASSWORD:?}" "${PGPASSWORD:?}"
@@ -31,7 +32,15 @@ measure() { # when the last good backup finished. Sent only after one, so a fail
 }
 trap 'rm -f "${readback:-}"; notify ERROR "foliolum backup FAILED"; exit 1' EXIT
 
-restic cat config >/dev/null 2>&1 || restic init
+# A repository that cannot be read may be a wrong address or password, and a new one there would hold
+# none of the history. So one is created only when backup.env says RESTIC_INIT=1.
+if ! restic cat config >/dev/null; then
+  if [ "${RESTIC_INIT:-}" != 1 ]; then
+    echo "cannot read the restic repository; for a first backup to a new one, set RESTIC_INIT=1" >&2
+    exit 1
+  fi
+  restic init
+fi
 # restic runs pg_dump itself, so a dump that fails stores no snapshot and fails the job. Piped in, this
 # shell would only see restic's exit status and keep a broken or empty dump as a good backup.
 restic backup --stdin-from-command --stdin-filename foliolum.dump --tag foliolum --host foliolum \

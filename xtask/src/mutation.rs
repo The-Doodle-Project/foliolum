@@ -185,9 +185,16 @@ fn workspace_diff(tier: &Tier, merge_base: &str, files: &[String]) -> Result<Str
     git_in(&dir, &args)
 }
 
+/// The API's database tests fail in CI without a database. A mutation job that has none says so, and
+/// they skip: mutants in the Postgres store then survive and are reported.
+fn database_opt_out(owner_url: Option<std::ffi::OsString>) -> Option<(&'static str, &'static str)> {
+    owner_url.is_none().then_some(("FOLIOLUM_TEST_NO_DB", "1"))
+}
+
 fn cargo_command(tier: &Tier, args: &[String]) -> Command {
     let mut c = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     c.args(args).current_dir(root().join(&tier.workspace));
+    c.envs(database_opt_out(std::env::var_os("FOLIOLUM_TEST_OWNER_URL")));
     c
 }
 
@@ -384,6 +391,12 @@ mod tests {
     }
 
     #[test]
+    fn a_job_without_a_database_tells_the_tests() {
+        assert_eq!(database_opt_out(None), Some(("FOLIOLUM_TEST_NO_DB", "1")));
+        assert_eq!(database_opt_out(Some("postgres://x".into())), None);
+    }
+
+    #[test]
     fn counts_and_listing_read_the_tool_json() {
         let k = counts(r#"{"caught":3,"missed":1,"timeout":2,"unviable":4}"#).unwrap();
         assert_eq!(k, Counts { caught: 3, missed: 1, timeout: 2, unviable: 4 });
@@ -433,7 +446,7 @@ mod tests {
     #[test]
     fn weekly_selection_covers_all_one_tier_or_one_shard() {
         let c = cfg();
-        assert_eq!(select_weekly(&c, None, None, true).unwrap().len(), 5);
+        assert_eq!(select_weekly(&c, None, None, true).unwrap().len(), 6);
         let one = select_weekly(&c, Some(3), Some("2/8"), false).unwrap();
         assert_eq!((one[0].0.n, one[0].1), (3, Some((2, 8))));
         assert_eq!(select_weekly(&c, Some(1), None, false).unwrap()[0].1, None);

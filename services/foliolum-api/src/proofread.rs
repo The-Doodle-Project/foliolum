@@ -176,13 +176,22 @@ pub fn suggestions(text: &str, answer: &str) -> Result<Vec<Suggestion>, AiError>
     Ok(out.into_iter().map(|(_, _, s)| s).collect())
 }
 
+/// What one check found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Checked {
+    pub suggestions: Vec<Suggestion>,
+    /// The answer listed more fixes than are passed on.
+    pub more: bool,
+}
+
 /// Proofreads `text`.
-pub async fn proofread(ai: &impl Ai, text: &str) -> Result<Vec<Suggestion>, AiError> {
+pub async fn proofread(ai: &impl Ai, text: &str) -> Result<Checked, AiError> {
     if text.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(Checked::default());
     }
     let answer = ai.complete(SYSTEM, text).await?;
-    suggestions(text, &answer)
+    let more = fixes(&answer).is_some_and(|f| f.len() > MAX_FIXES);
+    Ok(Checked { suggestions: suggestions(text, &answer)?, more })
 }
 
 #[cfg(test)]

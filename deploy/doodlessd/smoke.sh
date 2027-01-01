@@ -9,7 +9,7 @@
 set -euo pipefail
 name="${1:?usage: smoke.sh <container name>}"
 
-CURL_IMAGE="curlimages/curl:8.22.0"
+CURL_IMAGE="curlimages/curl:8.22.0@sha256:58adaa4e8dca9c988bae2aba4ab3434a0bb2da16bbe3f92dec39ec7785166777"
 BASE="http://127.0.0.1:8080"
 HOST="app.foliolum.app"
 
@@ -46,6 +46,9 @@ expect_header "'wasm-unsafe-eval'" /
 # Send for signature talks to TDPdf Sign, sign-in to Claviger, and nothing else.
 expect_header "connect-src 'self' https://sign.tdpdf.com https://sso.claviger.app;" /
 expect_header '^x-content-type-options: nosniff' /
+# A newly built image names its commit (smoke-image.sh, in CI). Not asked of a rollout, so that an
+# older image can still be put back.
+if [ -n "${EXPECT_COMMIT:-}" ]; then expect_header "^x-foliolum-commit: ${EXPECT_COMMIT}\$" /; fi
 grep -qF 'Based on DesignCraft.' <<<"$page" || fail "/: no DesignCraft credit"
 # The loading screen's two woff2 faces are loaded by the page's CSS, which needs font-src.
 expect_header "font-src 'self';" /

@@ -2,7 +2,20 @@
 use foliolum_api::pg::migrate;
 
 pub fn urls() -> Option<(String, String)> {
-    Some((std::env::var("FOLIOLUM_TEST_OWNER_URL").ok()?, std::env::var("FOLIOLUM_TEST_APP_URL").ok()?))
+    let var = |name: &str| std::env::var(name).ok();
+    let (owner, app) = (var("FOLIOLUM_TEST_OWNER_URL"), var("FOLIOLUM_TEST_APP_URL"));
+    database(owner, app, var("CI").as_deref(), var("FOLIOLUM_TEST_NO_DB").is_some()).unwrap_or_else(|why| panic!("{why}"))
+}
+
+/// The database a test should use. None, so the test skips, where the URLs are not set. In CI that is
+/// an error, so a lost setting cannot pass for a run, unless `no_db` says the job has none on purpose.
+pub fn database(owner: Option<String>, app: Option<String>, ci: Option<&str>, no_db: bool) -> Result<Option<(String, String)>, &'static str> {
+    let in_ci = ci.is_some_and(|v| !v.is_empty() && v != "false" && v != "0");
+    match (owner, app) {
+        (Some(owner), Some(app)) => Ok(Some((owner, app))),
+        _ if in_ci && !no_db => Err("CI is set but FOLIOLUM_TEST_OWNER_URL / FOLIOLUM_TEST_APP_URL are not: the database tests would not run"),
+        _ => Ok(None),
+    }
 }
 
 /// The roles and schema grants of db-init/01-roles.sh, made over a superuser connection. Idempotent.
