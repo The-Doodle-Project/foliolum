@@ -212,6 +212,20 @@ async fn a_withdrawn_key_stops_working_once_the_keys_are_old() {
 }
 
 #[tokio::test]
+async fn young_keys_are_served_from_memory_and_old_ones_are_read_again() {
+    let (url, hits) = jwks_server(json!({"keys": [rsa_jwk("k1")]})).await;
+    // No retry pause, so only the keys' age can keep a second call from fetching.
+    let v = Verifier::new(ISS, AUD, &url).with_ages(Duration::from_secs(5), Duration::ZERO);
+    for _ in 0..2 {
+        assert!(v.verify(&token("k1", json!({}))).await.is_some());
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "young keys are not asked for again");
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    assert!(v.verify(&token("k1", json!({}))).await.is_some());
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "old keys are");
+}
+
+#[tokio::test]
 async fn an_empty_or_unreadable_key_list_does_not_replace_good_keys() {
     let jwks = Arc::new(Mutex::new(json!({"keys": [rsa_jwk("k1")]})));
     let v = Verifier::new(ISS, AUD, &changing(jwks.clone()).await).with_ages(Duration::ZERO, Duration::ZERO);
